@@ -35,7 +35,12 @@ import {
   type V4ConversationResyncResult,
 } from "@zcode/shared/zcode-protocol-v4";
 import type { ConversationTransport } from "@/v4/transport.js";
-import { ensureAgentV4ConnectionHandshake } from "@/v4/agentV4ConnectionHandshake.js";
+import {
+  ensureAgentV4ConnectionHandshake,
+  invalidateAgentV4ConnectionHandshake,
+  subscribeAgentV4TransportReconnected,
+  withAgentV4HandshakeRetry,
+} from "@/v4/agentV4ConnectionHandshake.js";
 import { createWorkflowRunTransportMethods } from "@/v4/agentConversationTransportWorkflowRuns.js";
 import { createAckActivationBarrier } from "@/v4/ackActivationBarrier.js";
 import { createTopicWireDecoder } from "@/v4/topicWireDecoder.js";
@@ -128,6 +133,10 @@ export function createAgentConversationTransport(
     calibrate();
     return hello;
   };
+  // 兜底：底层 WebSocket 换代后服务端按连接记录握手，任何漏网的调用收到 handshakeRequired 时
+  // 清缓存、重新握手并重试一次。
+  const withHandshakeRetry = <T>(fn: () => Promise<T>): Promise<T> =>
+    withAgentV4HandshakeRetry(agentService, ensureHandshake, fn);
   const listeners = new Set<
     (frame: ConversationTopicFrame, context?: { deliveryKind: TopicFrameDeliveryKind }) => void
   >();
@@ -169,6 +178,7 @@ export function createAgentConversationTransport(
   let ttftUpstream: { dispose(): void } | undefined;
   let upstream: { dispose(): void } | null = null;
   let runtimeRestartUpstream: { dispose(): void } | null = null;
+  let transportReconnectedUpstream: { dispose(): void } | null = null;
   let runtimeLifecycleUpstream: { dispose(): void } | null = null;
   let runtimeGeneration = 0;
   const sessionGenerations = new Map<string, number>();
@@ -236,6 +246,21 @@ export function createAgentConversationTransport(
       topicBySubscriptionId.clear();
       for (const restartListener of runtimeRestartListeners) restartListener("runtimeRestart");
     });
+    // 底层 WebSocket 换代（手机切后台回来）：服务端按连接保存订阅与握手，旧订阅已随旧连接消失，
+    // 新连接上必须重新握手并重新订阅。上报 transportReplaced 让 store 保留已有消息与滚动位置，
+    // 携带 base 增量续传，把卡住的“思考中”更新到最新状态。
+    transportReconnectedUpstream ??= subscribeAgentV4TransportReconnected(agentService, () => {
+      if (!target.workspaceIdentity?.trim())
+        getLocalTtftObserver()?.interrupt(target.workspacePath);
+      invalidateAgentV4ConnectionHandshake(agentService);
+      runtimeGeneration += 1;
+      barrier.clear();
+      decoder.clear();
+      topicBySubscriptionId.clear();
+      for (const restartListener of runtimeRestartListeners) {
+        restartListener("transportReplaced");
+      }
+    });
   };
   const attachRuntimeLifecycleUpstream = () => {
     runtimeLifecycleUpstream ??=
@@ -297,15 +322,17 @@ export function createAgentConversationTransport(
         pending = barrier.begin(params.topic);
         const subscribeRuntimeGeneration = runtimeGeneration;
         const subscribeSessionGeneration = sessionGenerations.get(params.topic) ?? 0;
-        const result = await agentService.subscribeConversationV4({
-          ...workspace,
-          sessionId,
-          ...(params.base ? { base: params.base } : {}),
-          ...(params.visibility ? { visibility: params.visibility } : {}),
-          ...(params.retryInitialization
-            ? { retryInitialization: params.retryInitialization }
-            : {}),
-        });
+        const result = await withHandshakeRetry(() =>
+          agentService.subscribeConversationV4({
+            ...workspace,
+            sessionId,
+            ...(params.base ? { base: params.base } : {}),
+            ...(params.visibility ? { visibility: params.visibility } : {}),
+            ...(params.retryInitialization
+              ? { retryInitialization: params.retryInitialization }
+              : {}),
+          }),
+        );
         if (
           subscribeRuntimeGeneration !== runtimeGeneration ||
           subscribeSessionGeneration !== (sessionGenerations.get(params.topic) ?? 0)
@@ -392,12 +419,14 @@ export function createAgentConversationTransport(
       // 必须在 RPC 前解开 decoder fail-closed 门；assembler ordinal tombstone 仍保留，
       // 因此同 read 中早于 Promise continuation 到达的 K+1 recovery 可进入，<=K 仍丢。
       decoder.recover(topic, params.subscriptionId);
-      return agentService.resyncConversationV4({
-        ...workspace,
-        subscriptionId: params.subscriptionId,
-        base: params.base,
-        ...(params.forceSnapshot !== undefined ? { forceSnapshot: params.forceSnapshot } : {}),
-      });
+      return withHandshakeRetry(() =>
+        agentService.resyncConversationV4({
+          ...workspace,
+          subscriptionId: params.subscriptionId,
+          base: params.base,
+          ...(params.forceSnapshot !== undefined ? { forceSnapshot: params.forceSnapshot } : {}),
+        }),
+      );
     },
     async unsubscribe(subscriptionId: string): Promise<void> {
       // 本地 ownership 先释放；旧 service proxy 的 handshake/RPC 已失败时也不能继续投帧。
@@ -473,79 +502,100 @@ export function createAgentConversationTransport(
         throw new Error("proto.genUiContextUnsupported");
       }
       return sendWithConversationDelayE2E(envelope, () =>
-        agentService.sendConversationCommandV4({ ...workspace, ...context, envelope }),
+        withHandshakeRetry(() =>
+          agentService.sendConversationCommandV4({ ...workspace, ...context, envelope }),
+        ),
       );
     },
     async queryCommands(params: CommandsQueryParams): Promise<CommandsQueryResult> {
       await ensureHandshake();
-      return agentService.queryConversationCommandsV4({
-        ...workspace,
-        commands: params.commands,
-      });
+      return withHandshakeRetry(() =>
+        agentService.queryConversationCommandsV4({
+          ...workspace,
+          commands: params.commands,
+        }),
+      );
     },
     async rowsRange(params: V4ConversationRowsRangeParams): Promise<V4ConversationRowsRangeResult> {
       await ensureHandshake();
-      return agentService.conversationRowsRangeV4({
-        ...workspace,
-        sessionId: params.sessionId,
-        ...(params.beforeRowId !== undefined ? { beforeRowId: params.beforeRowId } : {}),
-        limit: params.limit,
-      });
+      return withHandshakeRetry(() =>
+        agentService.conversationRowsRangeV4({
+          ...workspace,
+          sessionId: params.sessionId,
+          ...(params.beforeRowId !== undefined ? { beforeRowId: params.beforeRowId } : {}),
+          limit: params.limit,
+        }),
+      );
     },
     async plans(params: V4ConversationPlansParams): Promise<V4ConversationPlansResult> {
       await ensureHandshake();
-      return agentService.conversationPlansV4({
-        ...workspace,
-        sessionId: params.sessionId,
-      });
+      return withHandshakeRetry(() =>
+        agentService.conversationPlansV4({
+          ...workspace,
+          sessionId: params.sessionId,
+        }),
+      );
     },
     // dwf journal 的两个只读查询拆在 agentConversationTransportWorkflowRuns.ts（max-lines 边界）。
-    ...createWorkflowRunTransportMethods({ agentService, ensureHandshake, workspace }),
+    ...createWorkflowRunTransportMethods({
+      agentService,
+      ensureHandshake,
+      withHandshakeRetry,
+      workspace,
+    }),
     async fileChanges(
       params: V4ConversationFileChangesParams,
     ): Promise<V4ConversationFileChangesResult> {
       await ensureHandshake();
-      return agentService.conversationFileChangesV4({
-        ...workspace,
-        sessionId: params.sessionId,
-        target: params.target,
-        baseRevision: params.baseRevision,
-        baseLogEpoch: params.baseLogEpoch,
-      });
+      return withHandshakeRetry(() =>
+        agentService.conversationFileChangesV4({
+          ...workspace,
+          sessionId: params.sessionId,
+          target: params.target,
+          baseRevision: params.baseRevision,
+          baseLogEpoch: params.baseLogEpoch,
+        }),
+      );
     },
     async fileRewindPreview(
       params: V4ConversationFileRewindPreviewParams,
     ): Promise<V4ConversationFileRewindPreviewResult> {
       await ensureHandshake();
-      return agentService.conversationFileRewindPreviewV4({
-        ...workspace,
-        sessionId: params.sessionId,
-        target: params.target,
-        baseRevision: params.baseRevision,
-        baseLogEpoch: params.baseLogEpoch,
-      });
+      return withHandshakeRetry(() =>
+        agentService.conversationFileRewindPreviewV4({
+          ...workspace,
+          sessionId: params.sessionId,
+          target: params.target,
+          baseRevision: params.baseRevision,
+          baseLogEpoch: params.baseLogEpoch,
+        }),
+      );
     },
     async attachmentPut(
       params: V4AttachmentPutParams,
       options?: AttachmentUploadOptions,
     ): Promise<V4AttachmentPutResult> {
       await ensureHandshake();
-      return uploadAttachmentTransaction(agentService, workspace, params, options);
+      return withHandshakeRetry(() =>
+        uploadAttachmentTransaction(agentService, workspace, params, options),
+      );
     },
     async attachmentRead(params) {
       params.signal?.throwIfAborted();
       await ensureHandshake();
       params.signal?.throwIfAborted();
       if (target.createLocalMediaPreviewUrl && params.mediaType?.startsWith("video/")) {
-        const source = await agentService.attachmentPreviewSourceV4({
-          ...workspace,
-          sessionId: params.sessionId,
-          ref: params.ref,
-          ...(params.target ? { target: params.target } : {}),
-          ...(params.attachmentIndex !== undefined
-            ? { attachmentIndex: params.attachmentIndex }
-            : {}),
-        });
+        const source = await withHandshakeRetry(() =>
+          agentService.attachmentPreviewSourceV4({
+            ...workspace,
+            sessionId: params.sessionId,
+            ref: params.ref,
+            ...(params.target ? { target: params.target } : {}),
+            ...(params.attachmentIndex !== undefined
+              ? { attachmentIndex: params.attachmentIndex }
+              : {}),
+          }),
+        );
         params.signal?.throwIfAborted();
         if (source.kind === "local_path") {
           return {
@@ -565,17 +615,19 @@ export function createAgentConversationTransport(
         if (chunkIndex >= PROTOCOL_V4_LIMITS.attachmentPreviewMaxChunks) {
           throw new Error("fault.attachment.previewTooManyChunks");
         }
-        const result = await agentService.attachmentReadV4({
-          ...workspace,
-          sessionId: params.sessionId,
-          ref: params.ref,
-          ...(params.target ? { target: params.target } : {}),
-          ...(params.attachmentIndex !== undefined
-            ? { attachmentIndex: params.attachmentIndex }
-            : {}),
-          offset,
-          limit: PROTOCOL_V4_LIMITS.attachmentChunkMaxBytes,
-        });
+        const result = await withHandshakeRetry(() =>
+          agentService.attachmentReadV4({
+            ...workspace,
+            sessionId: params.sessionId,
+            ref: params.ref,
+            ...(params.target ? { target: params.target } : {}),
+            ...(params.attachmentIndex !== undefined
+              ? { attachmentIndex: params.attachmentIndex }
+              : {}),
+            offset,
+            limit: PROTOCOL_V4_LIMITS.attachmentChunkMaxBytes,
+          }),
+        );
         // 旧的 request-id 保护只会忽略晚到结果，Dialog 关闭后仍会继续拉取
         // 最多 30MiB 视频。高层读取拥有取消语义，在每个在途 chunk 返回后立即停住。
         params.signal?.throwIfAborted();
@@ -616,17 +668,19 @@ export function createAgentConversationTransport(
       params.signal?.throwIfAborted();
       await ensureHandshake();
       params.signal?.throwIfAborted();
-      const result = await agentService.attachmentReadV4({
-        ...workspace,
-        sessionId: params.sessionId,
-        ref: params.ref,
-        ...(params.target ? { target: params.target } : {}),
-        ...(params.attachmentIndex !== undefined
-          ? { attachmentIndex: params.attachmentIndex }
-          : {}),
-        offset: params.offset,
-        limit: params.limit,
-      });
+      const result = await withHandshakeRetry(() =>
+        agentService.attachmentReadV4({
+          ...workspace,
+          sessionId: params.sessionId,
+          ref: params.ref,
+          ...(params.target ? { target: params.target } : {}),
+          ...(params.attachmentIndex !== undefined
+            ? { attachmentIndex: params.attachmentIndex }
+            : {}),
+          offset: params.offset,
+          limit: params.limit,
+        }),
+      );
       params.signal?.throwIfAborted();
       return {
         bytes: decodeBase64Chunk(result.dataBase64),
@@ -673,6 +727,8 @@ export function createAgentConversationTransport(
         if (runtimeRestartListeners.size === 0) {
           runtimeRestartUpstream?.dispose();
           runtimeRestartUpstream = null;
+          transportReconnectedUpstream?.dispose();
+          transportReconnectedUpstream = null;
         }
       };
     },

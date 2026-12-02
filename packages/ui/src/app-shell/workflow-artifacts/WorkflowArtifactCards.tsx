@@ -12,6 +12,10 @@ import { cn } from "@/components/lib/utils.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { formatArtifactBytes } from "@/app-shell/workflow-artifacts/artifactPresentation.js";
 import { toFileUrl } from "@/lib/path.js";
+import {
+  isBrowserOpenUnavailable,
+  useSupportsEmbeddedBrowser,
+} from "@/hooks/embeddedBrowserSupport.js";
 import type { WorkflowRunArtifactView } from "@/hooks/useWorkflowRunArtifacts.js";
 
 /**
@@ -105,8 +109,13 @@ export function WorkflowArtifactHtmlCard({
   onReveal?: () => void;
 }) {
   const { intl } = useZCodeIntl();
+  const supportsEmbeddedBrowser = useSupportsEmbeddedBrowser();
+  // 独立 Web 无内置浏览器：file:// 无法打开，回落到「仅本地」说明 + 可选定位入口。
   const openable =
-    isLatestVersion && localSourcePath !== undefined && onOpenBrowserUrl !== undefined;
+    isLatestVersion &&
+    localSourcePath !== undefined &&
+    onOpenBrowserUrl !== undefined &&
+    !isBrowserOpenUnavailable(toFileUrl(localSourcePath), supportsEmbeddedBrowser);
   return (
     <ArtifactMetadataCard
       artifact={artifact}

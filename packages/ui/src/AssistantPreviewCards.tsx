@@ -18,6 +18,10 @@ import {
 import type { CodeViewerSource } from "@/lib/codeViewer.js";
 import { FileDisplayIcon, resolveFileDisplayDescriptor } from "@/lib/fileDisplay.js";
 import { OpenSplitButton } from "@/OpenSplitButton.js";
+import {
+  isBrowserOpenUnavailable,
+  useSupportsEmbeddedBrowser,
+} from "@/hooks/embeddedBrowserSupport.js";
 
 export interface AssistantPreviewCardValidationResult {
   visibleCards: AssistantPreviewCard[];
@@ -273,6 +277,7 @@ function AssistantPreviewCardRow({
   compactForRemoteControl?: boolean;
 }) {
   const { intl } = useZCodeIntl();
+  const supportsEmbeddedBrowser = useSupportsEmbeddedBrowser();
   const filePath = getAssistantPreviewCardFilePath(card);
   const renderAsFile = shouldRenderAssistantPreviewCardAsFile(card, {
     workspaceIdentity,
@@ -353,8 +358,7 @@ function AssistantPreviewCardRow({
               workspacePath,
               localPath: card.url.startsWith("file:") ? card.filePath : undefined,
               // 远程工作区的 filePath 是远端路径，不能交给本机文件管理器定位。
-              sourcePath:
-                workspaceIdentity || workspaceRemoteSessionId ? undefined : card.filePath,
+              sourcePath: workspaceIdentity || workspaceRemoteSessionId ? undefined : card.filePath,
             }
           : {
               type: "file",
@@ -373,7 +377,13 @@ function AssistantPreviewCardRow({
                     }),
             }
       }
-      onOpenBrowserUrl={onOpenBrowserUrl}
+      onOpenBrowserUrl={
+        !renderAsFile &&
+        card.type === "website" &&
+        isBrowserOpenUnavailable(card.url, supportsEmbeddedBrowser)
+          ? undefined
+          : onOpenBrowserUrl
+      }
       onOpenFileLink={onOpenFileLink}
       onOpenCodeViewer={onOpenCodeViewer}
     />

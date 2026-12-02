@@ -60,6 +60,10 @@ import {
   createWorkspaceFileTreeHtmlBrowserUrl,
   isWorkspaceFileTreeHtmlFile,
 } from "@/workspace-file-tree/helpers.js";
+import {
+  isBrowserOpenUnavailable,
+  useSupportsEmbeddedBrowser,
+} from "@/hooks/embeddedBrowserSupport.js";
 import { getWorkspaceFileTreeHierarchyGuideStyle } from "@/workspace-file-tree/hierarchyGuides.js";
 import { useWorkspaceFileTreeRowDragState } from "@/workspace-file-tree/useWorkspaceFileTreeRowDragState.js";
 import { WorkspaceFileTreeRowName } from "@/workspace-file-tree/WorkspaceFileTreeRowName.js";
@@ -154,11 +158,17 @@ export function WorkspaceFileTreeRowView({
     name: row.name,
   };
 
+  // 独立 Web 没有内置浏览器，file:// 只会被浏览器拦截，菜单项与单击打开都必须隐藏。
+  const supportsEmbeddedBrowser = useSupportsEmbeddedBrowser();
   const canOpenInBrowser =
     !isDeletedFile &&
     !isRemoteWorkspaceFileTree &&
     Boolean(onOpenBrowserUrl) &&
-    isWorkspaceFileTreeHtmlFile(row);
+    isWorkspaceFileTreeHtmlFile(row) &&
+    !isBrowserOpenUnavailable(
+      createWorkspaceFileTreeHtmlBrowserUrl(row) ?? "",
+      supportsEmbeddedBrowser,
+    );
   const handleRowClick = (event: MouseEvent<HTMLDivElement>) => {
     onSelect(row.path);
     if (event.detail > 1) {

@@ -16,6 +16,7 @@ import { onTaskNavigationCommitted } from "@/store/zcodeSessionStoreNavigation.j
 import { useWorkspaceSessionsIndexItems } from "@/v4/useWorkspaceSessionsIndexItems.js";
 import { getTaskListRowActivity } from "@/v4/taskListRowActivity.js";
 import { getWindowControllerTaskListRegistry } from "@/v4/windowControllerTaskListRegistry.js";
+import { subscribeAgentV4TransportReconnected } from "@/v4/agentV4ConnectionHandshake.js";
 import { buildRemoteHostWorkspaceIdentity } from "@/project-sidebar/contract.js";
 import { logger } from "@/logger.js";
 import { useProjectUnreadSignals } from "@/project-sidebar/useProjectUnreadSignals.js";
@@ -375,10 +376,17 @@ export function useProjectTree(isDesktop = false) {
     await Promise.all([refresh(), observeSources()]);
   }, [refresh, observeSources]);
   useEffect(() => {
-    // Finder/终端移走或恢复目录不会产生项目写事件；回到窗口时重新检查并恢复观察。
+    // Finder/终端移走或恢复目录不会产生项目写事件；回到窗口或手机后台切回可见时重新检查。
     const onFocus = () => void refreshDirectory();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") void refreshDirectory();
+    };
     window.addEventListener("focus", onFocus);
-    return () => window.removeEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [refreshDirectory]);
   useEffect(() => {
     const subscriptions = (registry ? [] : scopes).map((scope) =>
@@ -386,6 +394,9 @@ export function useProjectTree(isDesktop = false) {
         if (event.type === "workspace_task_list_changed") void refresh();
       }),
     );
+    const reconnectSubscription = registry
+      ? null
+      : subscribeAgentV4TransportReconnected(services.zcodeAgentService, () => void refresh());
     const broadcast = projectChanges
       ? projectChanges.onDidChange(() => void refresh())
       : services.broadcastService.onMessage((event) => {
@@ -393,6 +404,7 @@ export function useProjectTree(isDesktop = false) {
         });
     return () => {
       subscriptions.forEach((subscription) => subscription.dispose());
+      reconnectSubscription?.dispose();
       broadcast.dispose();
     };
   }, [scopeKey, services, projectChanges, refresh, registry]);

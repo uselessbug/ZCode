@@ -17,7 +17,16 @@ import {
   RequestSecurityWorkspaceBridge,
   setRequestSecurityReporter,
 } from "@/request-security-edition/index.js";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { LucideProvider, RefreshCw } from "lucide-react";
 import {
   APP_RUNTIME_PREFERENCES_CHANGED_BROADCAST_CHANNEL,
@@ -87,6 +96,7 @@ import { useRemoteWorkspaceTabLifecycle } from "@/root/useRemoteWorkspaceTabLife
 import { RemoteWorkspaceControllerProvider } from "@/remote/useRemoteWorkspaceController.js";
 import { useRootProviderStateRefresh } from "@/root/useRootProviderStateRefresh.js";
 import { useModelSelectionServiceView } from "@/hooks/useModelSelectionView.js";
+import { subscribeAgentV4TransportReconnected } from "@/v4/agentV4ConnectionHandshake.js";
 import { useRootProviderSettingsSnapshot } from "@/root/useRootProviderSettingsSnapshot.js";
 import { useWebRemoteControlAuthSync } from "@/web-remote-control/app/useWebRemoteControlAuthSync.js";
 import { useRootOAuthEffects } from "@/root/useRootOAuthEffects.js";
@@ -228,12 +238,23 @@ function RootInner({
   initialWebRemoteControlMobileNavigationIntent,
   webRemoteControlTerminalTransportState,
   initialWorkspaceLoadingFallback,
+  mcpBaseHostDirectoryService,
+  isStandaloneWeb = false,
 }: RootProps) {
   const credentialRecovery = useCredentialStoreRecovery(isDesktop === true);
   useInterfaceModeTelemetry(platform, isDesktop === true);
+  // MCP 归属绑定必须早于子组件的 passive 读取 effect，因此单独用 layout effect。
+  useLayoutEffect(() => {
+    setMcpStorePlatform(platform, mcpBaseHostDirectoryService);
+    return () => {
+      // 保持入口归属、只清空平台引用：独立 Web base Host 需保持 base-required，
+      // 避免卸载/重绑间隙回退成 platform 模式读到假空。
+      setMcpStorePlatform(null, mcpBaseHostDirectoryService === undefined ? undefined : null);
+    };
+  }, [platform, mcpBaseHostDirectoryService]);
+
   useEffect(() => {
     setRequestSecurityReporter(platform);
-    setMcpStorePlatform(platform);
     // 对话 UI perf 只属于 desktop-continuous；Web/mobile 即使能看到权威状态也不装 reporter。
     setUiPerfArmsReporter(isDesktop ? platform : null);
     setSessionOpenArmsReporter(isDesktop ? platform : null);
@@ -241,7 +262,6 @@ function RootInner({
     setSendFunnelArmsReporter(isDesktop ? platform : null);
     return () => {
       setRequestSecurityReporter(null);
-      setMcpStorePlatform(null);
       setUiPerfArmsReporter(null);
       setSessionOpenArmsReporter(null);
       setSendFunnelArmsReporter(null);
@@ -323,6 +343,27 @@ function RootInner({
     () => services.modelSelectionService.getView(),
     [services.modelSelectionService],
   );
+  // 独立 Web 跨设备同步：断线期间在另一台设备改动的设置/模型不会推送过来。
+  // 底层 WebSocket 重连成功后补一次设置与模型列表刷新；用 ref 持有最新刷新函数，订阅只随 service 换代。
+  const standaloneReconnectRefreshRef = useRef({
+    refreshAppSettings,
+    reloadModelSelection: rootModelSelectionRead.reload,
+  });
+  standaloneReconnectRefreshRef.current = {
+    refreshAppSettings,
+    reloadModelSelection: rootModelSelectionRead.reload,
+  };
+  useEffect(() => {
+    if (!isStandaloneWeb) return;
+    const subscription = subscribeAgentV4TransportReconnected(services.zcodeAgentService, () => {
+      const latest = standaloneReconnectRefreshRef.current;
+      void Promise.resolve(latest.refreshAppSettings()).catch((error: unknown) => {
+        logger.warn("[Root] 重连后刷新设置失败", { error });
+      });
+      latest.reloadModelSelection();
+    });
+    return () => subscription?.dispose();
+  }, [isStandaloneWeb, services.zcodeAgentService]);
   const [remoteConnectionDialogOpen, setRemoteConnectionDialogOpen] = useState(false);
   const [remoteConnectionOpenPreference, setRemoteConnectionOpenPreference] =
     useState<RemoteConnectionOpenPreference | null>(null);
@@ -1029,6 +1070,7 @@ function RootInner({
 
   useRootPlatformEffects({
     clientMode: isWebRemoteControlRoot ? "web-remote-replayable" : "desktop-continuous",
+    standaloneWeb: isStandaloneWeb,
     initialWorkspaceAbsPath,
     initialWorkspaceIdentity,
     initialWorkspacePurpose,

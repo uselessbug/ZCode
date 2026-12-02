@@ -1,5 +1,6 @@
 import type { ComposerInitialConfig } from "@/store/zcodeSessionStoreTypes.js";
 import type { ModelSelection } from "@zcode/shared/model-selection";
+import type { SubmissionMode } from "@zcode/shared/zcode-protocol-v4";
 import type { ModelSelectionView } from "@zcode/services";
 import { readComposerRecent, resolveDraftInitialModelSelection } from "@/lib/composerRecent.js";
 import {
@@ -10,6 +11,20 @@ import {
   resolveComposerScope,
   readComposerWorkspaceScope,
 } from "@/v4/composer/composerDraftStore.js";
+
+/**
+ * 新草稿的初始权限模式。无项目草稿（scope.projectId === null）不继承 Recent 里的 "yolo"
+ * （全自动/bypass）：回退为 "build"，用户仍可在当前会话手动切换，下次新开无项目草稿仍回 "build"。
+ * 有归属项目的草稿保持原逻辑；Plan 始终初始化为 build，由 planEnabled 单独表达。
+ */
+export function resolveInitialDraftMode(
+  recentMode: SubmissionMode | undefined,
+  scope: ComposerScope | undefined,
+): SubmissionMode {
+  if (recentMode === undefined || recentMode === "plan") return "build";
+  if (recentMode === "yolo" && scope?.projectId === null) return "build";
+  return recentMode;
+}
 
 /**
  * 普通新任务与首次分享导入共用初始化；保留 Recent 原意图，由公共 View 解析有效选择。
@@ -26,7 +41,7 @@ export function initializeNewTaskDraft(
   return {
     draft: {
       ...draft,
-      mode: recent?.mode === "plan" ? "build" : (recent?.mode ?? "build"),
+      mode: resolveInitialDraftMode(recent?.mode, scope),
       planEnabled: false,
       modelSelection:
         recent?.modelSelection ??

@@ -13,7 +13,12 @@ import {
 } from "@zcode/shared/zcode-protocol-v4";
 import { sessionsIndexTopic } from "@zcode/shared/zcode-protocol-v4";
 import { logger } from "@/logger.js";
-import { ensureAgentV4ConnectionHandshake } from "@/v4/agentV4ConnectionHandshake.js";
+import {
+  ensureAgentV4ConnectionHandshake,
+  invalidateAgentV4ConnectionHandshake,
+  subscribeAgentV4TransportReconnected,
+  withAgentV4HandshakeRetry,
+} from "@/v4/agentV4ConnectionHandshake.js";
 import { createAckActivationBarrier } from "@/v4/ackActivationBarrier.js";
 import { createTopicWireDecoder } from "@/v4/topicWireDecoder.js";
 
@@ -39,7 +44,7 @@ export interface SessionsIndexTransport {
       deliveryKind?: TopicFrameDeliveryKind;
     }) => void,
   ): () => void;
-  onRuntimeRestart(listener: () => void): () => void;
+  onRuntimeRestart(listener: (reason?: "runtimeRestart" | "transportReplaced") => void): () => void;
   onRuntimeLifecycle?: (listener: (state: "available" | "unavailable") => void) => () => void;
 }
 
@@ -80,12 +85,15 @@ export function createAgentSessionsIndexTransport(
       agentService as Pick<IZCodeAgentService, "helloConversationV4" | "initializeConversationV4">,
     );
   };
+  const withHandshakeRetry = <T>(fn: () => Promise<T>): Promise<T> =>
+    withAgentV4HandshakeRetry(
+      agentService as Pick<IZCodeAgentService, "helloConversationV4" | "initializeConversationV4">,
+      ensureHandshake,
+      fn,
+    );
   const topic = sessionsIndexTopic(target.workspaceIdentity?.trim() || target.workspacePath);
   const listeners = new Set<
-    (
-      frame: SessionsIndexTopicFrame,
-      context?: { deliveryKind: TopicFrameDeliveryKind },
-    ) => void
+    (frame: SessionsIndexTopicFrame, context?: { deliveryKind: TopicFrameDeliveryKind }) => void
   >();
   const faultListeners = new Set<
     (fault: {
@@ -95,10 +103,8 @@ export function createAgentSessionsIndexTransport(
       deliveryKind?: TopicFrameDeliveryKind;
     }) => void
   >();
-  const restartListeners = new Set<() => void>();
-  const runtimeLifecycleListeners = new Set<
-    (state: "available" | "unavailable") => void
-  >();
+  const restartListeners = new Set<(reason?: "runtimeRestart" | "transportReplaced") => void>();
+  const runtimeLifecycleListeners = new Set<(state: "available" | "unavailable") => void>();
   const decoder = createTopicWireDecoder(
     new TopicWireFrameAssembler(sessionsIndexTopicFrameSchema),
     (frame: SessionsIndexTopicFrame, deliveryKind) => {
@@ -113,6 +119,7 @@ export function createAgentSessionsIndexTransport(
   });
   let upstream: { dispose(): void } | null = null;
   let restartUpstream: { dispose(): void } | null = null;
+  let transportReconnectedUpstream: { dispose(): void } | null = null;
   let lifecycleUpstream: { dispose(): void } | null = null;
   let activeSubscriptionId: string | null = null;
   let runtimeGeneration = 0;
@@ -123,12 +130,14 @@ export function createAgentSessionsIndexTransport(
       const pending = barrier.begin(topic);
       const subscribeRuntimeGeneration = runtimeGeneration;
       try {
-        const result = await agentService.subscribeSessionsIndexV4({
-          ...workspace,
-          runtimePolicy: "existing-only",
-          ...(params.base ? { base: params.base } : {}),
-          ...(params.visibility ? { visibility: params.visibility } : {}),
-        });
+        const result = await withHandshakeRetry(() =>
+          agentService.subscribeSessionsIndexV4({
+            ...workspace,
+            runtimePolicy: "existing-only",
+            ...(params.base ? { base: params.base } : {}),
+            ...(params.visibility ? { visibility: params.visibility } : {}),
+          }),
+        );
         if (subscribeRuntimeGeneration !== runtimeGeneration) {
           barrier.cancel(pending);
           throw new Error("fault.subscription.runtimeRestarted");
@@ -167,13 +176,15 @@ export function createAgentSessionsIndexTransport(
         throw new Error("fault.subscription.notOwned");
       }
       decoder.recover(topic, params.subscriptionId);
-      return agentService.resyncSessionsIndexV4({
-        ...workspace,
-        subscriptionId: params.subscriptionId,
-        base: params.base,
-        runtimePolicy: "existing-only",
-        ...(params.forceSnapshot !== undefined ? { forceSnapshot: params.forceSnapshot } : {}),
-      });
+      return withHandshakeRetry(() =>
+        agentService.resyncSessionsIndexV4({
+          ...workspace,
+          subscriptionId: params.subscriptionId,
+          base: params.base,
+          runtimePolicy: "existing-only",
+          ...(params.forceSnapshot !== undefined ? { forceSnapshot: params.forceSnapshot } : {}),
+        }),
+      );
     },
     async unsubscribe(subscriptionId) {
       // 本地 ownership 先释放；旧 service proxy 的 handshake/RPC 已失败时也不能继续投帧。
@@ -212,13 +223,29 @@ export function createAgentSessionsIndexTransport(
         barrier.clear();
         decoder.clear();
         activeSubscriptionId = null;
-        for (const restartListener of restartListeners) restartListener();
+        for (const restartListener of restartListeners) restartListener("runtimeRestart");
+      });
+      // 底层 WebSocket 换代：服务端订阅随旧连接消失，侧栏必须在新连接上重新握手并重订阅。
+      transportReconnectedUpstream ??= subscribeAgentV4TransportReconnected(agentService, () => {
+        invalidateAgentV4ConnectionHandshake(
+          agentService as Pick<
+            IZCodeAgentService,
+            "helloConversationV4" | "initializeConversationV4"
+          >,
+        );
+        runtimeGeneration += 1;
+        barrier.clear();
+        decoder.clear();
+        activeSubscriptionId = null;
+        for (const restartListener of restartListeners) restartListener("transportReplaced");
       });
       return () => {
         restartListeners.delete(listener);
         if (restartListeners.size === 0) {
           restartUpstream?.dispose();
           restartUpstream = null;
+          transportReconnectedUpstream?.dispose();
+          transportReconnectedUpstream = null;
         }
       };
     },
@@ -227,16 +254,17 @@ export function createAgentSessionsIndexTransport(
           onRuntimeLifecycle(listener: (state: "available" | "unavailable") => void) {
             const lifecycleListeners = runtimeLifecycleListeners;
             lifecycleListeners.add(listener);
-            lifecycleUpstream ??= agentService.onAgentRuntimeLifecycle?.((event) => {
-              if (event.workspaceKey !== targetWorkspaceKey) return;
-              runtimeGeneration += 1;
-              barrier.clear();
-              decoder.clear();
-              activeSubscriptionId = null;
-              for (const lifecycleListener of lifecycleListeners) {
-                lifecycleListener(event.state);
-              }
-            }) ?? null;
+            lifecycleUpstream ??=
+              agentService.onAgentRuntimeLifecycle?.((event) => {
+                if (event.workspaceKey !== targetWorkspaceKey) return;
+                runtimeGeneration += 1;
+                barrier.clear();
+                decoder.clear();
+                activeSubscriptionId = null;
+                for (const lifecycleListener of lifecycleListeners) {
+                  lifecycleListener(event.state);
+                }
+              }) ?? null;
             return () => {
               lifecycleListeners.delete(listener);
               if (lifecycleListeners.size === 0) {

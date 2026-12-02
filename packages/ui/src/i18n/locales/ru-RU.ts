@@ -3636,6 +3636,8 @@ const ruRU: Record<string, string> = {
   "settings.memory.viewer.expand": "Развернуть элементы памяти",
   "settings.memory.viewer.fileLoading": "Загрузка файла…",
   "settings.memory.viewer.fileDeleted": "Этот файл памяти удалён. Обновите список файлов.",
+  "settings.memory.viewer.fileLoadFailed":
+    "Не удалось загрузить файл памяти. Проверьте соединение и нажмите «Перезагрузить».",
   "settings.memory.viewer.fileTooLarge": "Файл памяти превышает лимит предпросмотра 5 MiB.",
   "settings.memory.viewer.fileChanged":
     "Файл памяти обновился во время чтения. Откройте его заново или обновите список файлов.",
@@ -7355,6 +7357,8 @@ const ruRU: Record<string, string> = {
     "Видео {filename} слишком большое ({size}). Сожмите его до {maxSize} или меньше и повторите попытку.",
   "chat.attachments.oversizedInlinePdf":
     "PDF {filename} слишком большой ({size}). Сожмите его до {maxSize} или меньше и повторите попытку.",
+  "chat.attachments.oversizedInlineFile":
+    "Вложение {filename} слишком большое ({size}). Максимальный размер одного файла — {maxSize}.",
   "chat.attachments.restoreDropped":
     "Некоторые вложения черновика не удалось восстановить после перезапуска. Добавьте их снова: {filenames}",
   "chat.attachments.clipboardText": "Вставленный текст",

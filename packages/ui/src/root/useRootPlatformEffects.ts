@@ -20,6 +20,7 @@ import {
   shouldPublishCompleteWorkspaceSnapshot,
 } from "@/root/rootPlatformWorkspaceSync.js";
 import { useOptionalBaseWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
+import { useStandaloneWebNotificationEffects } from "@/root/standaloneWebNotificationEffects.js";
 import {
   createShareImportIntent,
   isShareImportIntentSame,
@@ -33,6 +34,7 @@ export function useRootPlatformEffects({
   initialWorkspacePurpose,
   initialTaskId,
   initialTaskDraft,
+  standaloneWeb = false,
   clientMode = "desktop-continuous",
   canBootstrapInitialWorkspace = true,
   addTab,
@@ -63,6 +65,8 @@ export function useRootPlatformEffects({
   initialWorkspacePurpose?: import("@zcode/shared").WorkspacePurpose;
   initialTaskId?: string;
   initialTaskDraft?: CreateTaskOptions;
+  /** 入口显式声明的独立 Web 身份（不得用平台方法存在与否推断）。 */
+  standaloneWeb?: boolean;
   clientMode?: ZCodeTaskClientMode;
   canBootstrapInitialWorkspace?: boolean;
   addTab: (
@@ -265,30 +269,35 @@ export function useRootPlatformEffects({
           });
         })
       : () => {};
-    const disposeNotificationClick = platform.onTaskNotificationClick((taskId: string) => {
-      logger.info("[Root] onTaskNotificationClick:", taskId);
-      // 遍历所有 workspace 找到 taskId 所属的 workspace，然后激活对应 tab 并切换任务
-      const workspaces = useZCodeSessionStore.getState().workspaces;
-      for (const [workspacePath, workspaceState] of Object.entries(workspaces)) {
-        const taskMeta = workspaceState.taskListCache?.find((task) => task.taskId === taskId);
-        const hasTask = workspaceState.activeTaskId === taskId || Boolean(taskMeta);
-        if (hasTask) {
-          const targetWorkspacePath = taskMeta?.workspacePath ?? workspacePath;
-          const targetWorkspaceIdentity = taskMeta?.workspaceIdentity;
-          // 通知点击会从全局 workspace store 反查 task。
-          // 远端任务必须用 task meta 自带的 workspaceIdentity 激活和选中，否则会落到 path-only 桶。
-          activateTabByPath(
-            targetWorkspacePath,
-            targetWorkspaceIdentity ? { workspaceIdentity: targetWorkspaceIdentity } : undefined,
-          );
-          useZCodeSessionStore
-            .getState()
-            .setActiveTaskId(targetWorkspacePath, taskId, targetWorkspaceIdentity);
-          return;
-        }
-      }
-      logger.warn("[Root] onTaskNotificationClick: task not found in any workspace:", taskId);
-    });
+    // 独立 Web 的点击由 useStandaloneWebNotificationEffects 接管（跨工作区定位 + 重试）。
+    const disposeNotificationClick = standaloneWeb
+      ? () => {}
+      : platform.onTaskNotificationClick((taskId: string) => {
+          logger.info("[Root] onTaskNotificationClick:", taskId);
+          // 遍历所有 workspace 找到 taskId 所属的 workspace，然后激活对应 tab 并切换任务
+          const workspaces = useZCodeSessionStore.getState().workspaces;
+          for (const [workspacePath, workspaceState] of Object.entries(workspaces)) {
+            const taskMeta = workspaceState.taskListCache?.find((task) => task.taskId === taskId);
+            const hasTask = workspaceState.activeTaskId === taskId || Boolean(taskMeta);
+            if (hasTask) {
+              const targetWorkspacePath = taskMeta?.workspacePath ?? workspacePath;
+              const targetWorkspaceIdentity = taskMeta?.workspaceIdentity;
+              // 通知点击会从全局 workspace store 反查 task。
+              // 远端任务必须用 task meta 自带的 workspaceIdentity 激活和选中，否则会落到 path-only 桶。
+              activateTabByPath(
+                targetWorkspacePath,
+                targetWorkspaceIdentity
+                  ? { workspaceIdentity: targetWorkspaceIdentity }
+                  : undefined,
+              );
+              useZCodeSessionStore
+                .getState()
+                .setActiveTaskId(targetWorkspacePath, taskId, targetWorkspaceIdentity);
+              return;
+            }
+          }
+          logger.warn("[Root] onTaskNotificationClick: task not found in any workspace:", taskId);
+        });
     const disposeUpdateCheckResult = platform.onUpdateCheckResult
       ? platform.onUpdateCheckResult((payload) => {
           logger.info("[Root] onUpdateCheckResult:", payload.kind);
@@ -348,6 +357,7 @@ export function useRootPlatformEffects({
     activeWorkspaceIdentity,
     activeWorkspacePath,
     platform,
+    standaloneWeb,
     startNewTaskFromActiveWorkspace,
     tabs,
   ]);
@@ -680,4 +690,14 @@ export function useRootPlatformEffects({
     syncActiveSession();
     return useZCodeSessionStore.subscribe(syncActiveSession);
   }, [activeTab, activeTabId, isDesktop, platform]);
+
+  // 独立 Web：通知点击跨工作区定位与活跃会话同步（桌面端由 Main 处理）。
+  useStandaloneWebNotificationEffects({
+    standaloneWeb,
+    platform,
+    addTab,
+    activateTabByPath,
+    isReady: hasCompletedFullTabRestore,
+    failureMessage: intl.formatMessage({ id: "automations.runs.openSessionFailed" }),
+  });
 }

@@ -3570,6 +3570,8 @@ const koKR: Record<string, string> = {
   "settings.memory.viewer.fileLoading": "파일 로드 중…",
   "settings.memory.viewer.fileDeleted":
     "이 메모리 파일은 삭제되었습니다. 파일 목록을 새로고침하여 업데이트하세요.",
+  "settings.memory.viewer.fileLoadFailed":
+    "메모리 파일을 불러오지 못했습니다. 연결을 확인한 후 “다시 불러오기”를 누르세요.",
   "settings.memory.viewer.fileTooLarge": "이 메모리 파일은 미리 보기 한도인 5 MiB를 초과합니다.",
   "settings.memory.viewer.fileChanged":
     "읽는 도중 이 메모리 파일이 업데이트되었습니다. 다시 열거나 파일 목록을 새로고침하세요.",
@@ -7212,6 +7214,8 @@ const koKR: Record<string, string> = {
     "동영상 첨부 파일 {filename}이(가) 너무 큽니다({size}). {maxSize} 이하로 압축한 후 다시 시도하세요.",
   "chat.attachments.oversizedInlinePdf":
     "PDF 첨부 파일 {filename}이(가) 너무 큽니다({size}). {maxSize} 이하로 압축한 후 다시 시도하세요.",
+  "chat.attachments.oversizedInlineFile":
+    "첨부 파일 {filename}이(가) 너무 큽니다({size}). 파일당 최대 크기는 {maxSize}입니다.",
   "chat.attachments.restoreDropped":
     "다시 시작한 후 일부 초안 첨부 파일을 복원할 수 없습니다. 다시 추가하세요: {filenames}",
   "chat.attachments.clipboardText": "붙여넣은 텍스트",

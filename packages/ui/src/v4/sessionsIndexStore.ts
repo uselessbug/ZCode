@@ -49,6 +49,16 @@ function isTransientSubscribeError(error: unknown): boolean {
       ? String((error as { code?: unknown }).code ?? "")
       : "";
   const message = error instanceof Error ? error.message : String(error);
+  // 弱网重连抖动：重连瞬间底层 WebSocket 可能再次断开，subscribe 以 ConnectionClosed 拒绝。
+  // 这类错误是瞬断而非订阅本身失败，按瞬时退避重试并保留现有会话列表，
+  // 不能落入 error 分支把侧栏聚合成“还没有对话”；下次 transportReplaced 会立即恢复。
+  if (
+    (error instanceof Error && error.name === "ConnectionClosed") ||
+    message.includes("ChannelClient is not connected") ||
+    message.includes("WebSocket connection closed")
+  ) {
+    return true;
+  }
   if (["EBUSY", "EMFILE", "ENFILE"].includes(code)) {
     return true;
   }
@@ -224,8 +234,18 @@ export class SessionsIndexStore {
           if (state === "available") this.handleRuntimeAvailable();
           else this.handleRuntimeUnavailable();
         });
+        // 与 conversationProjectionStore 对齐：底层 WebSocket 换代只经 onRuntimeRestart
+        // 发布 "transportReplaced"，不触发 CLI runtime lifecycle；二选一会让任务列表漏接重连、
+        // 把切后台前的 running 转圈圈永久留在界面上。只认 transportReplaced 以免与 available 重叠。
+        this.restartUnsub = transport.onRuntimeRestart((reason) => {
+          if (reason !== "transportReplaced") return;
+          this.handleTransportReplaced();
+        });
       } else {
-        this.restartUnsub = transport.onRuntimeRestart(() => this.handleRuntimeRestart());
+        this.restartUnsub = transport.onRuntimeRestart((reason) => {
+          if (reason === "transportReplaced") this.handleTransportReplaced();
+          else this.handleRuntimeRestart();
+        });
       }
     }
     const generation = ++this.generation;
@@ -680,6 +700,24 @@ export class SessionsIndexStore {
   private handleRuntimeAvailable(): void {
     if (this.closed || !this.transport) return;
     this.handleRuntimeRestart();
+  }
+
+  /** 底层 WebSocket 换代：外层已控频，立即携当前水位重订阅同步最新运行/完成状态。 */
+  private handleTransportReplaced(): void {
+    if (this.closed || !this.transport) return;
+    if (this.runtimeRestartReconnectTimer) {
+      clearTimeout(this.runtimeRestartReconnectTimer);
+      this.runtimeRestartReconnectTimer = null;
+    }
+    this.runtimeRestartBurstCount = 0;
+    this.generation += 1;
+    this.clearErrorRecoveryRetry();
+    this.errorRecoveryRetryAttempt = 0;
+    this.subscriptionId = null;
+    this.awaitingInitial = null;
+    this.discardRecovery();
+    this.subscriptionHasAppliedBase = false;
+    void this.connect(this.transport);
   }
 
   private handleRuntimeUnavailable(): void {
