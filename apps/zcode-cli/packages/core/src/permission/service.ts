@@ -25,6 +25,10 @@ import { isPreapprovedWorkflowDraftWrite } from "./workflow-draft-path.js";
 import { applyPermissionUpdates } from "../tool/executor/permission-rules.js";
 import { isWebFetchPreapprovedUrl } from "../tool/webfetch-preapproved.js";
 import type { ToolPermissionRulePolicy } from "../tool/types.js";
+import {
+  CROSS_WORKSPACE_READ_RULE_ID,
+  isCrossWorkspaceSensitiveRead,
+} from "./workspace-isolation.js";
 
 // -----------------------------------------------
 // Types
@@ -49,10 +53,18 @@ export interface PermissionContext {
   planEnabled?: boolean;
   prePlanMode?: Exclude<CollaborationMode, "plan">;
   /**
-   * 会话工作目录。判定相对路径的落点用（目前只有 workflow 草稿免确认这一条），
+   * 会话工作目录。判定相对路径的落点用（workflow 草稿免确认与跨工作区读取隔离），
    * 可选：拿不到工作目录的调用方照常按其余规则判定，不会因此少一层确认。
    */
   workingDirectory?: string;
+  /** 归属工作区根目录（优先级高于可能随 child workingDirectory 变化的 workspaceRoot）。 */
+  workspacePath?: string;
+  /** 会话初始工作区边界，用于跨工作区敏感读取隔离。 */
+  workspaceRoot?: string;
+  /** 会话允许的附加工作目录。 */
+  additionalDirectories?: readonly string[];
+  /** 会话持久记忆目录，供跨工作区读取白名单识别。 */
+  memoryRoot?: string;
 }
 
 export interface PermissionToolCapability {
@@ -151,6 +163,22 @@ export class PermissionService {
     // 保留 staging 的工具级确认，不被 Guarded 普通调用的 YOLO 基础策略跳过。
     if (capability.alwaysAsk) {
       return this.checkAlwaysAsk(context, capability, projectRules, rulePolicy);
+    }
+
+    // 启用 ZCODE_OPS_WORKSPACE_ROOTS 时，非运维会话对工作区及运行必需白名单之外路径的
+    // Read/Grep/Glob 强制升级为 ask，即使在 yolo/guarded/plan 模式下也不能免审批直通。
+    if (
+      isCrossWorkspaceSensitiveRead({
+        toolName: context.toolName,
+        toolInput: context.input,
+        workingDirectory: context.workingDirectory,
+        workspacePath: context.workspacePath,
+        workspaceRoot: context.workspaceRoot,
+        additionalDirectories: context.additionalDirectories,
+        memoryRoot: context.memoryRoot,
+      })
+    ) {
+      return this.checkCrossWorkspaceSensitiveRead(context, capability, projectRules, rulePolicy);
     }
 
     if ((context.mode === "yolo" || context.mode === "guarded") && !planEnabled) {
@@ -470,6 +498,68 @@ export class PermissionService {
       capability,
       "tool.alwaysAsk",
       `Tool ${context.toolName} always requires explicit approval`,
+    );
+  }
+
+  private checkCrossWorkspaceSensitiveRead(
+    context: PermissionContext,
+    capability: ResolvedPermissionCapability,
+    projectRules?: PermissionRuleset | null,
+    rulePolicy?: ToolPermissionRulePolicy,
+  ): PermissionDecisionResult {
+    if (context.mode === "auto") {
+      return this.deny(
+        context,
+        capability,
+        "mode.auto.unimplemented",
+        "Auto mode is reserved but not implemented yet",
+      );
+    }
+    if (this.config.disallowedTools.has(context.toolName)) {
+      return this.deny(
+        context,
+        capability,
+        "rule.disallowedTools",
+        toolDeniedMessage(context.toolName),
+      );
+    }
+    if (this.matchesProjectRules(projectRules, "deny", context, capability, rulePolicy)) {
+      return this.deny(
+        context,
+        capability,
+        "rule.project.deny",
+        `Tool ${context.toolName} is denied by project permission rules`,
+      );
+    }
+    if (this.matchesProjectRules(projectRules, "ask", context, capability, rulePolicy)) {
+      return this.ask(
+        context,
+        capability,
+        "rule.project.ask",
+        `Tool ${context.toolName} requires approval by project permission rules`,
+      );
+    }
+    if (this.matchesProjectRules(this.sessionRules, "allow", context, capability, rulePolicy)) {
+      return this.allow(
+        context,
+        capability,
+        "rule.session.allow",
+        `Tool ${context.toolName} was allowed for this session`,
+      );
+    }
+    if (this.matchesProjectRules(projectRules, "allow", context, capability, rulePolicy)) {
+      return this.allow(
+        context,
+        capability,
+        "rule.project.allow",
+        `Tool ${context.toolName} is allowed by project permission rules`,
+      );
+    }
+    return this.ask(
+      context,
+      capability,
+      CROSS_WORKSPACE_READ_RULE_ID,
+      `Reading outside the current workspace with ${context.toolName} requires explicit approval`,
     );
   }
 

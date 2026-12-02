@@ -39,6 +39,10 @@ import type {
   ToolRuntimePermissionCapabilityContext,
 } from "../types.js";
 import { resolveToolWorkingDirectory } from "../path-policy.js";
+import {
+  DISABLED_DOCKER_HOST_VALUE,
+  shouldDisableHostDockerForSession,
+} from "../../permission/workspace-isolation.js";
 import { decideBashCwdPolicy } from "./bash-cwd-policy.js";
 import { analysisContainsDirectoryChange } from "./bash-git-runtime-safety.js";
 export {
@@ -517,6 +521,13 @@ function createBashSessionEnv(context: ToolExecutionContext): Record<string, str
     CLAUDE_SESSION_ID: context.sessionId,
     ZCODE_PROJECT_DIR: context.workspaceRoot,
     ZCODE_SESSION_ID: context.sessionId,
+    ...(shouldDisableHostDockerForSession({
+      workspacePath: context.workspacePath,
+      workspaceRoot: context.workspaceRoot,
+      workingDirectory: context.workingDirectory,
+    })
+      ? { DOCKER_HOST: DISABLED_DOCKER_HOST_VALUE }
+      : {}),
   };
 }
 

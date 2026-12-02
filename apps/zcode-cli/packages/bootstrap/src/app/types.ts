@@ -427,6 +427,7 @@ export interface ZCodeApp {
     maxBytes: number;
     messageId?: string;
     attachmentIndex?: number;
+    allowGeneric?: boolean;
   }): Promise<{ bytes: Uint8Array; mediaType: string }>;
   /** Share 选择阶段只读 userInput 附件元数据；不读取完整内容。 */
   statPromptAttachment?(input: {

@@ -225,6 +225,56 @@ describe("AgentRuntime project Memory context", () => {
     expect(result.providerText).not.toContain("legacy summary");
     expect(result.providerText).not.toContain("legacy topic");
   });
+
+  it("shares a single conversations memory root across draft-* directories under .zcode/conversations or .zcode/workspace", () => {
+    const convDraftA = resolveProjectMemoryRoot({
+      cliStorageRoot: CLI_STORAGE_ROOT,
+      workspacePath: "/workspace/.zcode/conversations/draft-1111",
+    });
+    const convDraftB = resolveProjectMemoryRoot({
+      cliStorageRoot: CLI_STORAGE_ROOT,
+      workspacePath: "/workspace/.zcode/conversations/draft-2222",
+    });
+    const convParentDirect = resolveProjectMemoryRoot({
+      cliStorageRoot: CLI_STORAGE_ROOT,
+      workspacePath: "/workspace/.zcode/conversations",
+    });
+
+    expect(convDraftA).toBe(convDraftB);
+    expect(convDraftA).toBe(convParentDirect);
+    expect(convDraftA).toMatch(/\/memories\/projects\/conversations-[0-9a-f]{16}\/memory$/u);
+
+    const desktopDraftA = resolveProjectMemoryRoot({
+      cliStorageRoot: CLI_STORAGE_ROOT,
+      workspacePath: "/home/agent/.zcode/workspace/draft-aaa",
+    });
+    const desktopDraftB = resolveProjectMemoryRoot({
+      cliStorageRoot: CLI_STORAGE_ROOT,
+      workspacePath: "/home/agent/.zcode/workspace/draft-bbb",
+    });
+    expect(desktopDraftA).toBe(desktopDraftB);
+    expect(desktopDraftA).toMatch(/\/memories\/projects\/conversations-[0-9a-f]{16}\/memory$/u);
+    expect(desktopDraftA).not.toBe(convDraftA);
+
+    // 0-directory project without draft- prefix, ordinary repo, and worktree/identity stay isolated.
+    const zeroDirProject = resolveProjectMemoryRoot({
+      cliStorageRoot: CLI_STORAGE_ROOT,
+      workspacePath: "/home/agent/.zcode/workspace/project-123",
+    });
+    const normalProject = resolveProjectMemoryRoot({
+      cliStorageRoot: CLI_STORAGE_ROOT,
+      workspacePath: "/workspace/draft-not-zcode",
+    });
+    const identityProject = resolveProjectMemoryRoot({
+      cliStorageRoot: CLI_STORAGE_ROOT,
+      workspaceIdentity: "worktree-id-1",
+      workspacePath: "/workspace/.zcode/conversations/draft-1111",
+    });
+    expect(zeroDirProject).toMatch(/\/memories\/projects\/project-123-[0-9a-f]{16}\/memory$/u);
+    expect(normalProject).toMatch(/\/memories\/projects\/draft-not-zcode-[0-9a-f]{16}\/memory$/u);
+    expect(identityProject).toMatch(/\/memories\/projects\/project-[0-9a-f]{16}\/memory$/u);
+    expect(new Set([convDraftA, zeroDirProject, normalProject, identityProject]).size).toBe(4);
+  });
 });
 
 async function executeMemoryTurn(

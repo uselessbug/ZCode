@@ -145,7 +145,9 @@ export interface ToolExecutorOptions {
   bashShellSelection?: ExecutionShellSelection;
   getBashShellSelection?: () => ExecutionShellSelection | undefined;
   workingDirectory?: string;
+  workspacePath?: string;
   workspaceRoot?: string;
+  additionalDirectories?: readonly string[];
   workspaceIdentity?: string;
   workspaceKey?: string;
   remoteSessionId?: string;
@@ -156,6 +158,7 @@ export interface ToolExecutorOptions {
   syncSubagent?: boolean;
   getWorkingDirectory?: () => string;
   setWorkingDirectory?: (cwd: string) => Promise<void> | void;
+  getWorkspacePath?: () => string | undefined;
   getWorkspaceRoot?: () => string;
   getMemoryRoot?: () => string | undefined;
   traceContext?: TraceContext;
@@ -297,7 +300,9 @@ export interface ToolExecutorDeps {
   getBashShellSelection?: () => ExecutionShellSelection | undefined;
   getWorkingDirectory: () => string;
   setWorkingDirectory?: (cwd: string) => Promise<void> | void;
+  getWorkspacePath?: () => string | undefined;
   getWorkspaceRoot: () => string;
+  additionalDirectories?: readonly string[];
   workspaceIdentity?: string;
   workspaceKey?: string;
   remoteSessionId?: string;

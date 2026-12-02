@@ -604,6 +604,120 @@ describe("session persistence", () => {
     }
   });
 
+  it("allows reading non-media artifact attachments only when allowGeneric is true", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "zcode-generic-attachment-read-"));
+    const artifactStore = createNodeToolArtifactStore({
+      imageCacheRootDir: join(tempRoot, "image-cache"),
+      rootDir: join(tempRoot, "artifacts"),
+      videoCacheRootDir: join(tempRoot, "video-cache"),
+    });
+    const store = await createSqliteSessionStore({ dbPath: ":memory:" });
+    const sessionId = createSessionId("generic-attachment-read");
+    const messageId = createMessageId();
+    let app: Awaited<ReturnType<typeof createZCodeApp>> | undefined;
+
+    try {
+      await store.createSession({
+        id: sessionId,
+        projectID: createProjectId("generic-attachment-project"),
+        slug: "generic-attachment-read",
+        directory: tempRoot,
+        title: "Generic attachment read",
+        version: "test",
+      });
+      app = await createZCodeApp({
+        artifactStore,
+        bootstrapModelConfig: {
+          main: {
+            apiKeyRequired: false,
+            baseURL: "https://api.example.test/anthropic",
+            kind: "anthropic",
+            model: "agent-model",
+            provider: "custom-provider",
+          },
+        },
+        env: {},
+        providerRegistry: createTestProviderRegistry(),
+        runtimeConfig: { workingDirectory: tempRoot },
+        sessionId,
+        sessionStore: store,
+        skipUserConfig: true,
+      });
+      await store.saveMessage({
+        id: messageId,
+        sessionID: sessionId,
+        role: "user",
+        time: { created: 1 },
+        agent: "zcode-agent",
+        model: { providerID: "custom-provider", modelID: "agent-model" },
+      });
+
+      const cases = [
+        {
+          fileName: "bundle.zip",
+          mime: "application/zip",
+          bytes: Uint8Array.from([0x50, 0x4b, 0x03, 0x04]),
+        },
+        {
+          fileName: "config.json",
+          mime: "application/json",
+          bytes: Buffer.from('{"ok":true}\n', "utf8"),
+        },
+        {
+          fileName: "report.docx",
+          mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          bytes: Uint8Array.from([0x50, 0x4b, 0x05, 0x06]),
+        },
+      ] as const;
+
+      for (const [attachmentIndex, item] of cases.entries()) {
+        const artifact = await app.writePromptAttachment({
+          bytes: item.bytes,
+          fileName: item.fileName,
+          mime: item.mime,
+        });
+        await store.savePart({
+          id: createPartId(),
+          sessionID: sessionId,
+          messageID: messageId,
+          type: "file",
+          filename: item.fileName,
+          mime: item.mime,
+          url: artifact.ref,
+          metadata: { artifactUri: artifact.ref, storageKind: "artifact" },
+        });
+
+        await expect(
+          app.readPromptAttachment({
+            ref: artifact.ref,
+            mime: item.mime,
+            maxBytes: 1024,
+            messageId,
+            attachmentIndex,
+          }),
+        ).rejects.toThrow("fault.attachment.previewNotMedia");
+
+        await expect(
+          app.readPromptAttachment({
+            ref: artifact.ref,
+            mime: item.mime,
+            maxBytes: 1024,
+            messageId,
+            attachmentIndex,
+            allowGeneric: true,
+          }),
+        ).resolves.toEqual({
+          bytes: Buffer.from(item.bytes),
+          mediaType: item.mime,
+        });
+      }
+    } finally {
+      await app?.close?.();
+      store.close();
+      await rm(tempRoot, { force: true, recursive: true });
+    }
+  });
+
   it("filters skills disabled through skills path config during app startup", async () => {
     const tempRoot = await mkdtemp(join(tmpdir(), "zcode-bootstrap-skill-disable-"));
     const configPath = join(tempRoot, "config.json");

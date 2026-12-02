@@ -146,6 +146,7 @@ function decodePromptAttachmentDataUrl(
   content: string,
   fallbackMime: string,
   maxBytes: number,
+  allowGeneric = false,
 ): { bytes: Uint8Array; mediaType: string } {
   const commaIndex = content.indexOf(",");
   const headerParts =
@@ -162,6 +163,7 @@ function decodePromptAttachmentDataUrl(
     throw new Error("fault.attachment.previewArtifactInvalid");
   }
   if (
+    !allowGeneric &&
     !mediaType.startsWith("image/") &&
     !mediaType.startsWith("video/") &&
     mediaType !== "application/pdf" &&
@@ -1400,7 +1402,12 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
             uri: ref,
             trace: traceContext,
           });
-          return decodePromptAttachmentDataUrl(artifact.content, mediaType, input.maxBytes);
+          return decodePromptAttachmentDataUrl(
+            artifact.content,
+            mediaType,
+            input.maxBytes,
+            input.allowGeneric,
+          );
         }
         const read = await fileSystemPort.readBinaryFile({
           path: ref,

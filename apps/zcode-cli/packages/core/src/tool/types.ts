@@ -260,6 +260,7 @@ export interface ToolExecutionContext {
   embeddedSearch?: ToolEmbeddedSearchContext;
   setWorkingDirectory?: (cwd: string) => Promise<void> | void;
   workingDirectory: string;
+  workspacePath?: string;
   workspaceRoot: string;
   workspaceIdentity?: string;
   /** 会话所属 workspace 的 key；受管 worktree 会话 = 项目，不等于 workingDirectory。 */
@@ -563,7 +564,10 @@ export interface ToolRuntimePermissionCapabilityContext {
   bashShellSelection?: ExecutionShellSelection;
   runtimeScope?: ToolRuntimeScope;
   workingDirectory?: string;
+  workspacePath?: string;
   workspaceRoot?: string;
+  additionalDirectories?: readonly string[];
+  memoryRoot?: string;
 }
 
 export interface ToolExecutionModelContext {

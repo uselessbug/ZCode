@@ -46,6 +46,9 @@ export function resolveRuntimePermissionContext(
     // 能力事件也必须使用实际 shell，否则经审批的 CMD 命令会被重新标成只读。
     bashShellSelection: deps.getBashShellSelection?.() ?? deps.bashShellSelection,
     workingDirectory: deps.getWorkingDirectory(),
+    workspacePath: deps.getWorkspacePath?.(),
     workspaceRoot: deps.getWorkspaceRoot(),
+    additionalDirectories: deps.additionalDirectories,
+    memoryRoot: deps.getMemoryRoot?.(),
   };
 }

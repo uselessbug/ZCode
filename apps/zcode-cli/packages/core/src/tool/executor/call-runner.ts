@@ -613,6 +613,7 @@ async function executeToolCallImpl(
         bashShellSelection,
         setWorkingDirectory: deps.setWorkingDirectory,
         workingDirectory: guardedWorkingDirectory ?? deps.getWorkingDirectory(),
+        workspacePath: deps.getWorkspacePath?.(),
         workspaceRoot: deps.getWorkspaceRoot(),
         workspaceIdentity: deps.workspaceIdentity,
         workspaceKey: deps.workspaceKey,

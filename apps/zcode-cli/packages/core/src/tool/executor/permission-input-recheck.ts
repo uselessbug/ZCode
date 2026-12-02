@@ -7,6 +7,7 @@ import type {
   ToolRuntimePermissionCapabilityContext,
 } from "../types.js";
 import { applyMemoryFilePermission, targetsMemoryFile } from "./memory-file-permission.js";
+import { CROSS_WORKSPACE_READ_RULE_ID } from "../../permission/workspace-isolation.js";
 import { resolveRuntimePermissionCapability } from "./permission-capability.js";
 import type { ToolExecutorDeps } from "./types.js";
 
@@ -30,7 +31,7 @@ export function recheckPermissionHookModifiedInput(input: {
   // 根因（2026-09-17 review）：此前在此重新构造只含 runtimeScope/cwd 的缩减上下文，丢掉 mode 与
   // bashShellSelection；一旦 guarded 复用重判路径，matcher 会静默失效。上下文只能有一个构造点。
   const { context: runtimePermissionContext } = input;
-  const { workingDirectory, workspaceRoot } = runtimePermissionContext;
+  const { workingDirectory, workspacePath, workspaceRoot } = runtimePermissionContext;
   const permissionContext: PermissionContext = {
     input: input.modifiedInput,
     mode: input.mode,
@@ -38,8 +39,12 @@ export function recheckPermissionHookModifiedInput(input: {
     planEnabled: input.deps.sessionModePort?.isPlanEnabled?.(),
     riskLevel: input.entry.metadata.riskLevel,
     toolName: input.toolCall.name,
-    // 与首次判定同源：hook 改过 input 之后，草稿免确认仍要按同一个工作目录复核。
+    // 与首次判定同源：hook 改过 input 之后，草稿免确认与跨工作区隔离仍要按同一个上下文复核。
     workingDirectory,
+    workspacePath,
+    workspaceRoot,
+    additionalDirectories: runtimePermissionContext.additionalDirectories,
+    memoryRoot: runtimePermissionContext.memoryRoot ?? input.deps.getMemoryRoot?.(),
   };
   const rulePolicy = input.entry.resolvePermissionRulePolicy?.(
     input.modifiedInput,
@@ -68,6 +73,7 @@ export function recheckPermissionHookModifiedInput(input: {
   if (
     decision.decision !== "ask" ||
     (decision.ruleId !== "rule.project.ask" &&
+      decision.ruleId !== CROSS_WORKSPACE_READ_RULE_ID &&
       !targetsMemoryFile({
         executionInput: input.modifiedInput,
         memoryRoot: input.deps.getMemoryRoot?.(),
