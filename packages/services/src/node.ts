@@ -50,6 +50,12 @@ import { HOST_WORKTREE_COMMAND } from "#src/zcode-agent/zcodeAgent.js";
 import { createTaskGroupService, ITaskGroupService, groupTaskKey } from "#src/task-groups/index.js";
 import { IGenUiService } from "./gen-ui/contract.js";
 import { createGenUiService } from "./gen-ui/node.js";
+import {
+  IWebPushService,
+  createWebPushService,
+  type CreateWebPushServiceOptions,
+} from "./web-push/index.js";
+export { createWebPushService, type CreateWebPushServiceOptions } from "./web-push/index.js";
 // import { channelReplyHostRequestSchema, channelReplyResultSchema } from "@zcode/shared";
 /* eslint-disable max-lines -- host process 服务注册和启动装配需要集中维护，拆散后会更难追踪依赖注入顺序 */
 // Node.js service implementations — NOT safe to import in browser code
@@ -107,6 +113,12 @@ export {
   type TopicResourcePeers,
 } from "./zcode-agent/topicResourcePeers.js";
 export { createTopicResourceRelayChannel } from "./zcode-agent/topicResourceRelayChannel.js";
+import {
+  closeTaskBrowserSessionsBestEffort,
+  type BrowserAmbientContextExecutor,
+} from "./zcode-agent/zcodeAgentBrowserAmbientContext.js";
+
+export type BrowserControlExecutor = BrowserAmbientContextExecutor;
 
 export { createFileService } from "./file/fileService.js";
 export {
@@ -173,7 +185,18 @@ export { GitCommitMessageGenerator } from "./git/gitCommitMessageGenerator.js";
 export { createGitCheckpointService } from "./git/gitCheckpointService.js";
 export { createSystemService } from "./system/systemService.js";
 export { listSSHConfigAliasesFromLocalConfig } from "./system/sshConfigAlias.js";
-export { createTerminalService } from "./terminal/terminalService.js";
+export {
+  createTerminalService,
+  createTerminalScope,
+  createStandaloneTerminalOwners,
+  DEFAULT_STANDALONE_TERMINAL_OWNER_GRACE_MS,
+  MAX_ACTIVE_TERMINALS_PER_OWNER,
+  MAX_TOTAL_STANDALONE_TERMINALS,
+  type StandaloneTerminalOwnerBindRequest,
+  type StandaloneTerminalConnectionLease,
+  type StandaloneTerminalOwners,
+  type StandaloneTerminalOwnersOptions,
+} from "./terminal/terminalService.js";
 export {
   createSettingService,
   createSettingServiceWithMigrations,
@@ -411,6 +434,7 @@ import {
   buildServerRemoteWorkspaceIdentity,
   DEFAULT_APP_TOOL_SEARCH_MODE,
   remoteHostIdFromWorkspaceIdentity,
+  resolveWorkspaceKey,
 } from "@zcode/shared";
 import { SourceServerWorkspaceAliasRepo } from "./session/sourceServerWorkspaceAliasRepo.js";
 import { SourceServerWorkspaceIdentityMapper } from "./source-server-workspace/sourceServerWorkspaceIdentityChannelServer.js";
@@ -479,10 +503,12 @@ import {
 import { createOnboardingRecordService } from "./onboarding/onboardingRecordService.js";
 import { createLegacyTeamOrganizationResolver } from "./model-provider/legacyTeamOrganizationResolver.js";
 import { createObservableSettingService } from "./setting/observableSettingService.js";
+import { normalizeSettingsPatch } from "./setting/normalizeSettingsPatch.js";
 import { createCredentialService } from "./credential/credentialService.js";
 import { createBroadcastService } from "./broadcast/broadcastService.js";
 import {
   createZCodeAgentService,
+  getInProcessPendingInteractionDetail,
   getInProcessPluginUserOptionsReader,
 } from "./zcode-agent/zcodeAgentService.js";
 import type { PluginUserOptionsReader } from "./zcode-agent/pluginHostQueriesClient.js";
@@ -683,9 +709,6 @@ import {
   type ServiceAuthorityMode,
   resolveRuntimeZCodeEndpointOrigin,
   resolveSafeTelemetryHostname,
-  type BrowserBackendDescriptor,
-  type BrowserClientMode,
-  type BrowserCommand,
   isZCodeCuaMcpCommand,
   isZCodeCuaMcpPackageArg,
   isZCodeCuaInternalFeatureEnabled,
@@ -769,6 +792,7 @@ const providerProvisioningTriggerDisposers = new WeakMap<
 >();
 // 自动归档定时扫描器不是 IPC 服务，随 services 释放时停掉定时器与设置监听。
 const taskAutoArchiveDisposers = new WeakMap<ServiceCollection, () => void>();
+const replyLanguageSyncDisposers = new WeakMap<ServiceCollection, () => void>();
 // TaskIndexRepo / OffPeakTaskRepo 等各自持有 tasks-index.sqlite 的连接句柄；
 // dispose 链必须统一关闭：Windows 上句柄悬着会让宿主回收后临时目录 rm 撞 EBUSY
 // （stdioDesktopPresentationSurface 单测稳定复现），Linux 的 unlink-while-open 语义掩盖了泄漏。
@@ -1318,6 +1342,10 @@ export function createLocalServices(options: {
     automation: ZCodeAutomation;
     run: ZCodeAutomationRun;
   }) => Promise<void>;
+  /** 校验当前 manual dispatcher 是否仍可接纳新请求（未关闭）。 */
+  canDispatchAutomationManualRun?: () => boolean;
+  /** 定时任务定义变更后唤醒进程内调度器。 */
+  onAutomationChanged?: (automationId?: string) => void;
   /** 闲时任务翻 schedulable 后请求宿主立即唤醒 scheduler（desktop host 注入 parentPort 转发）。 */
   onOffPeakSchedulerWakeRequested?: () => void;
   // 注入点：默认 resolver 已能覆盖 dev/桌面/SSH 远端三类形态；
@@ -1341,6 +1369,10 @@ export function createLocalServices(options: {
   /** Desktop Host 私有通知；只在 Source 成功持久化后请求 Main 调度远端镜像。 */
   onProviderProvisioningSourceChanged?: (trigger: ProviderProvisioningSourceTrigger) => void;
   serviceAuthorityMode?: ServiceAuthorityMode;
+  /** 独立 Web 本地宿主模式（原生走 "local"，工作区/草稿/Worktree 落到 defaultWorkspaceRoot/.zcode 下）。 */
+  localHostMode?: boolean;
+  /** 独立 Web 默认工作区根，缺省读 ZCODE_DEFAULT_WORKSPACE_DIR 或 "/workspace"。 */
+  defaultWorkspaceRoot?: string;
   /** 可信 Server Core 注入，区分物理持库 Host 与历史 workspace canonical route。 */
   projectStorageHostId?: string;
   sourceServerWorkspaceService?: ISourceServerWorkspaceService;
@@ -1365,38 +1397,20 @@ export function createLocalServices(options: {
    * docs/plugins/extension-host.md §17.2）。它不注册进 ServiceCollection，也不在任何 RPC 频道上。
    */
   onAppControlServiceCreated?: (handle: AppControlServiceHandle) => void;
-  /** browser-use 执行桥（host→main WebContentsView+CDP）；desktop host 注入，缺省则 browser 不可用。 */
-  browserControlExecutor?: {
-    list(input: {
-      requestId: string;
-      sessionId: string;
-      turnId?: string;
-      workspaceKey: string;
-      workspacePath: string;
-      workspaceIdentity?: string;
-      remoteSessionId?: string;
-      clientMode: BrowserClientMode;
-      sessionContext: "live" | "cached";
-    }): Promise<BrowserBackendDescriptor[]>;
-    execute(input: {
-      requestId: string;
-      browserId?: string;
-      browserGeneration?: number;
-      sessionId: string;
-      turnId?: string;
-      workspaceKey: string;
-      workspacePath: string;
-      workspaceIdentity?: string;
-      remoteSessionId?: string;
-      clientMode: BrowserClientMode;
-      sessionContext: "live" | "cached";
-      command: BrowserCommand;
-    }): Promise<{ ok: boolean; [k: string]: unknown }>;
-  };
+  /** browser-use 执行桥；desktop host 或独立 HTTP server 注入，缺省则 browser 不可用。 */
+  browserControlExecutor?: BrowserControlExecutor;
   /** Windows desktop-local Host 的 CUA turn 状态投影；其它 authority 会在装配层拒绝。 */
   cuaOperationStateReporter?: CuaOperationStateReporter;
+  /** standalone-server 默认 5 分钟空闲回收插件控制面进程；测试可注入短超时。 */
+  pluginManagementIdleTimeoutMs?: number;
+  /** 仅独立 HTTP Host 注入标准 Web Push 服务实例，桌面端保持未注入。 */
+  webPushService?: IWebPushService;
 }): ServiceCollection {
   const isDesktopAttachedRemote = options?.serviceAuthorityMode === "desktop-attached-remote";
+  const resolvedDefaultWorkspaceRoot =
+    options?.defaultWorkspaceRoot?.trim() ||
+    process.env["ZCODE_DEFAULT_WORKSPACE_DIR"]?.trim() ||
+    "/workspace";
   // host / remote server 以前直接沿用当前进程环境启动后续服务。
   // GUI 启动的 desktop、SSH/WSL/Docker 拉起的 remote server 往往拿不到用户 login shell 里的 PATH，
   // 导致 bun 这类只在 shell profile 里追加的命令在 ZCode Agent/终端里不可见。
@@ -1425,6 +1439,55 @@ export function createLocalServices(options: {
   const settingService = createObservableSettingService(
     options?.settingService ?? localSettings!.service,
   );
+  let resolveStandaloneReplyLanguage: (() => string | null | Promise<string | null>) | undefined;
+  let stopReplyLanguageSync: (() => void) | undefined;
+  if (!options?.resolveReplyLanguage && options?.localHostMode) {
+    let replyLanguageDisposed = false;
+    let cachedReplyLanguage: string | null | undefined;
+    let pendingReplyLanguageRead: Promise<string | null> | null = null;
+    let replyLanguageEpoch = 0;
+    const loadStandaloneReplyLanguage = (): Promise<string | null> => {
+      if (pendingReplyLanguageRead) return pendingReplyLanguageRead;
+      const epoch = ++replyLanguageEpoch;
+      const read = settingService
+        .get()
+        .then((nextSettings) => {
+          const next = nextSettings.replyLanguage ?? null;
+          if (!replyLanguageDisposed && epoch === replyLanguageEpoch) {
+            cachedReplyLanguage = next;
+          }
+          return next;
+        })
+        .finally(() => {
+          if (pendingReplyLanguageRead === read) pendingReplyLanguageRead = null;
+        });
+      pendingReplyLanguageRead = read;
+      return read;
+    };
+    void loadStandaloneReplyLanguage().catch(() => {});
+    const originalSettingUpdate = settingService.update.bind(settingService);
+    settingService.update = async (patch, expectedAccountSettings) => {
+      if (expectedAccountSettings) await originalSettingUpdate(patch, expectedAccountSettings);
+      else await originalSettingUpdate(patch);
+      if (!replyLanguageDisposed && "replyLanguage" in patch) {
+        replyLanguageEpoch += 1;
+        pendingReplyLanguageRead = null;
+        cachedReplyLanguage = normalizeSettingsPatch(patch).replyLanguage ?? null;
+      }
+    };
+    const unsubscribeReplyLanguage = settingService.onDidUpdate((event) => {
+      if (!replyLanguageDisposed && event.keys.includes("replyLanguage")) {
+        void loadStandaloneReplyLanguage().catch(() => {});
+      }
+    });
+    resolveStandaloneReplyLanguage = () =>
+      cachedReplyLanguage !== undefined ? cachedReplyLanguage : loadStandaloneReplyLanguage();
+    stopReplyLanguageSync = () => {
+      replyLanguageDisposed = true;
+      pendingReplyLanguageRead = null;
+      unsubscribeReplyLanguage();
+    };
+  }
   const resolveCurrentZCodeEndpointOrigin = async () =>
     resolveRuntimeZCodeEndpointOrigin(process.env, {
       overrideOrigin: (await settingService.get()).zcodeEndpointOrigin,
@@ -2347,7 +2410,12 @@ export function createLocalServices(options: {
     ownerHostId: options?.projectStorageHostId,
     resolveHost: options?.resolveProjectHostService,
     repository: () => taskIndexRepo.getProjectRepository(),
-    workspaceDirectory: join(projectDataRoot(), "workspace"),
+    workspaceDirectory: options?.localHostMode
+      ? join(resolvedDefaultWorkspaceRoot, ".zcode", "workspace")
+      : join(projectDataRoot(), "workspace"),
+    ...(options?.localHostMode
+      ? { draftWorkspaceDirectory: join(resolvedDefaultWorkspaceRoot, ".zcode", "conversations") }
+      : {}),
     afterChange: publishProjectChange,
     // zcodeAgentService 在下方创建；端口只在命令执行时取用它。
     data: {
@@ -2406,6 +2474,12 @@ export function createLocalServices(options: {
   // primaryWindowCoordinator 创建并复用已有窗口，renderer 刷新复用原 Host。以后支持多个主窗口时，
   // 删除需要改由 main 跨 Host 协调（docs/git/worktree.md §8.3）。
   const worktreeRemovalGate = createWorktreeRemovalGate();
+  let resolveSessionSummaryRef:
+    | ((
+        workspace: { workspacePath: string; workspaceIdentity?: string },
+        sessionId: string,
+      ) => ReturnType<ReturnType<typeof createZCodeTaskIndexSyncer>["getSessionSummary"]>)
+    | undefined;
   const zcodeAgentService = createZCodeAgentService({
     credentialCipherProvider,
     reportPluginTelemetryEvent: options?.reportPluginTelemetryEvent,
@@ -2471,13 +2545,39 @@ export function createLocalServices(options: {
       desktopContextPromptEnabled,
     }),
     onAutomationManualRunRequested: options?.onAutomationManualRunRequested,
+    canDispatchAutomationManualRun: options?.canDispatchAutomationManualRun,
+    onAutomationChanged: options?.onAutomationChanged,
     // createLocalServices 虽然暴露了 reporter 注入点，旧装配却没有继续传给
     // ZCodeAgentProcessManager，导致 host 永远不向 main 上报 Agent spawn/exit，进程监控器
     // 因而看不到实际运行的 Agent，也无法验证只读到可写升级是否复用同一进程。
     processLifecycleReporter: options?.processLifecycleReporter,
+    ...(options?.pluginManagementIdleTimeoutMs !== undefined
+      ? { pluginManagementIdleTimeoutMs: options.pluginManagementIdleTimeoutMs }
+      : options?.serviceAuthorityMode === "standalone-server"
+        ? { pluginManagementIdleTimeoutMs: 5 * 60_000 }
+        : {}),
     spawnFallbackCwd: options?.zcodeAgentSpawnFallbackCwd,
+    ...(options?.localHostMode
+      ? {
+          sharedTaskRuntimeWorkspacePath: join(
+            resolvedDefaultWorkspaceRoot,
+            ".zcode",
+            "conversations",
+          ),
+        }
+      : {}),
     // browser-use：host→main 执行桥透传给 agent service 的 onRequest browserExecute 路由。
+    serviceAuthorityMode: options?.serviceAuthorityMode,
     browserControlExecutor: options?.browserControlExecutor,
+    ...(options?.webPushService
+      ? {
+          webPushService: options.webPushService,
+          resolveSessionSummary: (
+            workspace: { workspacePath: string; workspaceIdentity?: string },
+            sessionId: string,
+          ) => resolveSessionSummaryRef?.(workspace, sessionId),
+        }
+      : {}),
     // 机器人凭据只归属于授权 Host；远端独立服务不能借用本机配置扩大读取范围。
     // 渠道工具等待插件入口接入，仅停用默认发送接线，保留完整实现。
     // channelReplyExecutor: async (value) => {
@@ -2647,8 +2747,9 @@ export function createLocalServices(options: {
           readSubagentRuntimeConfig: subagentsService.readRuntimeConfig,
         }
       : {}),
-    // 只有 Desktop Host 注入回复语言；远端与 Web 不注入，CLI 读到 null 后按对话语言回复。
-    resolveReplyLanguage: options?.resolveReplyLanguage,
+    // 桌面 Host 注入 options.resolveReplyLanguage；独立 Web 从 settingService 内存同步；
+    // 普通远控 Source Server 保持未注入，CLI 读到 null 后按对话语言回复。
+    resolveReplyLanguage: options?.resolveReplyLanguage ?? resolveStandaloneReplyLanguage,
     ...(isDesktopAttachedRemote
       ? { sessionRuntimePreferencesAuthority: "external" as const }
       : {
@@ -2691,7 +2792,17 @@ export function createLocalServices(options: {
       ? (runningTaskCount) =>
           options.taskRuntimeReporter?.onActiveSessionCountChanged?.({ runningTaskCount })
       : undefined,
+    browserControlExecutor: options?.browserControlExecutor,
+    ...(options?.webPushService
+      ? {
+          webPushService: options.webPushService,
+          resolveInteractionDetail: (interactionId) =>
+            getInProcessPendingInteractionDetail(zcodeAgentService, interactionId),
+        }
+      : {}),
   });
+  resolveSessionSummaryRef = zcodeTaskIndexSyncer.getSessionSummary;
+  const autoArchiveLogger = createServiceLogger("task-auto-archive");
   // 自动归档只由这里的定时扫描触发（启动首轮 + 每小时 + 设置变更补扫）；readTree 与任务点击
   // 都不再执行 archiveInactive。判据仍排除 syncer 观察到的非终态会话，不为扫描启动 CLI。
   const taskAutoArchiveScheduler = createTaskAutoArchiveScheduler({
@@ -2708,8 +2819,29 @@ export function createLocalServices(options: {
     afterChange: async (archived) => {
       // Bug 根因：自动归档直接改 sqlite，只广播项目变更，不发 task_archived；
       // Controller 依赖任务事实流关闭已归档任务的 tab，缺事件会让出声的 Browser guest 留在后台。
+      const byWorkspace = new Map<
+        string,
+        { workspacePath: string; workspaceIdentity?: string; sessionIds: string[] }
+      >();
       for (const task of archived) {
         zcodeTaskIndexSyncer.emitWorkspaceTaskListChanged(task, undefined, "task_archived");
+        const key = resolveWorkspaceKey(task);
+        const entry = byWorkspace.get(key) ?? {
+          workspacePath: task.workspacePath,
+          ...(task.workspaceIdentity ? { workspaceIdentity: task.workspaceIdentity } : {}),
+          sessionIds: [],
+        };
+        entry.sessionIds.push(task.taskId);
+        byWorkspace.set(key, entry);
+      }
+      for (const group of byWorkspace.values()) {
+        await closeTaskBrowserSessionsBestEffort(options?.browserControlExecutor, group, (error) =>
+          autoArchiveLogger.warn(undefined, "自动归档后回收浏览器会话失败", {
+            workspacePath: group.workspacePath,
+            sessionIds: group.sessionIds,
+            error: error instanceof Error ? error.message : String(error),
+          }),
+        );
       }
       await publishProjectChange();
     },
@@ -2767,12 +2899,15 @@ export function createLocalServices(options: {
   });
   const isLocalProjectHost =
     !options?.projectStorageHostId || options.projectStorageHostId === "local";
+  const managedWorktreeDataBaseDir = options?.localHostMode
+    ? () => resolvedDefaultWorkspaceRoot
+    : getDataBaseDir;
   const managedWorktreeService = createManagedWorktreeService({
     isLocalHost: isLocalProjectHost,
     repository: () => taskIndexRepo.getProjectRepository(),
     git: createGitWorktreeRepo({
       commandProvider: createGitCommandProvider(),
-      dataBaseDir: getDataBaseDir,
+      dataBaseDir: managedWorktreeDataBaseDir,
     }),
     removalGate: worktreeRemovalGate,
     runtime: {
@@ -2808,6 +2943,8 @@ export function createLocalServices(options: {
     taskIndexSyncer: zcodeTaskIndexSyncer,
     settingService,
     cuaProductMcpServerResolver,
+    browserControlExecutor: options?.browserControlExecutor,
+    ...(options?.localHostMode ? { defaultWorkspaceRoot: resolvedDefaultWorkspaceRoot } : {}),
   });
   appControlService = createAppControlService({
     sourceServerId: options?.projectStorageHostId ?? "local",
@@ -3362,6 +3499,9 @@ export function createLocalServices(options: {
   services
     .register(IProviderSettingsService, providerRuntime.providerSettings)
     .register(IModelSelectionService, providerRuntime.modelSelection);
+  if (options?.webPushService) {
+    services.register(IWebPushService, options.webPushService);
+  }
   if (isDesktopAttachedRemote || options.providerProvisioningTargetEnabled === true) {
     services.register(
       IProviderProvisioningTargetService,
@@ -3392,6 +3532,9 @@ export function createLocalServices(options: {
     },
   );
 
+  if (stopReplyLanguageSync) {
+    replyLanguageSyncDisposers.set(services, stopReplyLanguageSync);
+  }
   // 见 sharedSqliteRepos 声明处注释：登记全部 tasks-index sqlite 句柄，dispose 链统一关闭
   sqliteReposToClose.push(taskIndexRepo);
   sharedSqliteRepos.set(services, sqliteReposToClose);
@@ -3517,7 +3660,13 @@ export function disposeServiceResources(services: ServiceCollection): void {
   providerProvisioningSources.delete(services);
   taskAutoArchiveDisposers.get(services)?.();
   taskAutoArchiveDisposers.delete(services);
+  replyLanguageSyncDisposers.get(services)?.();
+  replyLanguageSyncDisposers.delete(services);
   managedHostApiNetworkTransports.get(services)?.dispose();
+  const webPush = services.getOptional(IWebPushService);
+  if (webPush) {
+    void webPush.dispose().catch(() => {});
+  }
 }
 
 export async function disposeServiceResourcesAndWait(services: ServiceCollection): Promise<void> {
@@ -3562,10 +3711,16 @@ export async function disposeServiceResourcesAndWait(services: ServiceCollection
   providerProvisioningSources.delete(services);
   taskAutoArchiveDisposers.get(services)?.();
   taskAutoArchiveDisposers.delete(services);
+  replyLanguageSyncDisposers.get(services)?.();
+  replyLanguageSyncDisposers.delete(services);
   await managedHostApiNetworkTransports
     .get(services)
     ?.disposeAndWait()
     .catch(() => {});
+  const webPush = services.getOptional(IWebPushService);
+  if (webPush) {
+    await webPush.dispose().catch(() => {});
+  }
 }
 
 /** 所有应用入口在开放 RPC / 调度器前等待；失败不启动业务写者。 */
@@ -3600,8 +3755,7 @@ export {
 
 export { startupStorage } from "#src/startup-storage/index.js";
 
-/** 独立 Server 共用迁移屏障与身份装配；入口不得以 local owner 开放远端项目 RPC。 */
-export async function createServerHostServices(options: {
+export interface ServerHostServicesOptions {
   topicResourceRelayChannel?: NonNullable<
     Parameters<typeof createLocalServices>[0]
   >["topicResourceRelayChannel"];
@@ -3609,15 +3763,27 @@ export async function createServerHostServices(options: {
   zcodeBuiltinProviderConfigFilePath: string;
   providerProvisioningTargetEnabled?: boolean;
   credentialCipherProvider?: CredentialCipher;
-}) {
+  /** 开启原生 "local" 独立 Web 宿主模式（不传 projectStorageHostId，不注册远端身份映射）。 */
+  localHostMode?: boolean;
+  /** 独立 Web 默认工作区根，缺省读 ZCODE_DEFAULT_WORKSPACE_DIR 或 "/workspace"。 */
+  defaultWorkspaceRoot?: string;
+  browserControlExecutor?: BrowserControlExecutor;
+  pluginManagementIdleTimeoutMs?: number;
+  webPushEnabled?: boolean;
+  webPushOptions?: CreateWebPushServiceOptions;
+  onAutomationManualRunRequested?: NonNullable<
+    Parameters<typeof createLocalServices>[0]
+  >["onAutomationManualRunRequested"];
+  canDispatchAutomationManualRun?: () => boolean;
+  onAutomationChanged?: (automationId?: string) => void;
+}
+
+/** 独立 Server 共用迁移屏障与身份装配；远端模式以 canonical remote host 开放 RPC，localHostMode 原生走 "local"。 */
+export async function createServerHostServices(options: ServerHostServicesOptions) {
   // 无桌面环境不能等到首次登录或 Provisioning 才发现系统库缺失。
   const credentialCipherProvider =
     options.credentialCipherProvider ??
     (await createServerCredentialCipher({ filePath: getCredentialsFilePath() }));
-  const projectStorageHostId = remoteHostIdFromWorkspaceIdentity(
-    buildServerRemoteWorkspaceIdentity({ serverId: options.sourceServerId, workspacePath: "/" }),
-  );
-  if (!projectStorageHostId) throw new Error("Invalid Source Server storage identity");
   // Bug 原因：billing/balance 把 X-Device-Mid 当必填，而独立 Server 主机没有 Desktop main 写设备身份，
   // buildZCodeSourceHeaders() 又只读不生成。原修复只放在旧 stdio entry，SSH/WSL/Docker 的 Core 与
   // Lite HTTP 入口共用本装配却没有确保，首次 Start Plan 权益查询返回 400，Start 模型被判为不可用。
@@ -3629,6 +3795,37 @@ export async function createServerHostServices(options: {
       error instanceof Error ? error.message : String(error),
     );
   });
+  const webPushService =
+    options.webPushEnabled === true ? createWebPushService(options.webPushOptions) : undefined;
+  if (options.localHostMode) {
+    await migrateApplicationStorage(await createSettingService().get(), "local");
+    const services = createLocalServices({
+      credentialCipherProvider,
+      zcodeBuiltinProviderConfigFilePath: options.zcodeBuiltinProviderConfigFilePath,
+      providerProvisioningTargetEnabled: options.providerProvisioningTargetEnabled,
+      serviceAuthorityMode: "standalone-server",
+      localHostMode: true,
+      defaultWorkspaceRoot: options.defaultWorkspaceRoot,
+      topicResourceRelayChannel: options.topicResourceRelayChannel,
+      browserControlExecutor: options.browserControlExecutor,
+      ...(webPushService ? { webPushService } : {}),
+      ...(options.pluginManagementIdleTimeoutMs !== undefined
+        ? { pluginManagementIdleTimeoutMs: options.pluginManagementIdleTimeoutMs }
+        : {}),
+      onAutomationManualRunRequested: options.onAutomationManualRunRequested,
+      canDispatchAutomationManualRun: options.canDispatchAutomationManualRun,
+      onAutomationChanged: options.onAutomationChanged,
+    });
+    return {
+      services,
+      workspaceIdentityMapper: undefined,
+      migrationFailedPathCount: 0,
+    };
+  }
+  const projectStorageHostId = remoteHostIdFromWorkspaceIdentity(
+    buildServerRemoteWorkspaceIdentity({ serverId: options.sourceServerId, workspacePath: "/" }),
+  );
+  if (!projectStorageHostId) throw new Error("Invalid Source Server storage identity");
   await migrateApplicationStorage(await createSettingService().get(), projectStorageHostId);
   const workspaceAliasRepo = new SourceServerWorkspaceAliasRepo();
   const workspaceIdentityMapper = new SourceServerWorkspaceIdentityMapper();
@@ -3654,8 +3851,30 @@ export async function createServerHostServices(options: {
     topicResourceRelayChannel: options.topicResourceRelayChannel,
     projectStorageHostId,
     sourceServerWorkspaceService,
+    browserControlExecutor: options.browserControlExecutor,
+    ...(webPushService ? { webPushService } : {}),
+    ...(options.pluginManagementIdleTimeoutMs !== undefined
+      ? { pluginManagementIdleTimeoutMs: options.pluginManagementIdleTimeoutMs }
+      : {}),
+    onAutomationManualRunRequested: options.onAutomationManualRunRequested,
+    canDispatchAutomationManualRun: options.canDispatchAutomationManualRun,
+    onAutomationChanged: options.onAutomationChanged,
   });
   return { services, workspaceIdentityMapper, migrationFailedPathCount };
+}
+
+/** 独立 Web 工作台原生 "local" 宿主装配入口（不走远端身份映射）。 */
+export async function createStandaloneWebHostServices(
+  options: Omit<ServerHostServicesOptions, "localHostMode" | "sourceServerId"> & {
+    sourceServerId?: string;
+  },
+) {
+  return createServerHostServices({
+    ...options,
+    sourceServerId: options.sourceServerId ?? "standalone-local",
+    localHostMode: true,
+    webPushEnabled: options.webPushEnabled ?? true,
+  });
 }
 
 export { scopeConversationShareServiceForAttachment } from "./conversation-share/conversationShareConnectionScope.js";

@@ -9,8 +9,9 @@ import { uploadBotGroupAttachments } from "./groupAttachmentUpload.js";
 import { createHash, randomUUID } from "node:crypto";
 import { createZCodeAgentConnectionScope } from "#src/zcode-agent/zcodeAgentConnectionScope.js";
 import { existsSync, readFileSync } from "node:fs";
+import { readdir, rmdir } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import {
   Emitter,
   Event,
@@ -181,6 +182,10 @@ import {
   normalizeAvailableZCodeMode,
   settingsToConfigOptions,
 } from "./zcodeConfigOptions.js";
+import {
+  closeTaskBrowserSessionsBestEffort,
+  type BrowserAmbientContextExecutor,
+} from "./zcodeAgentBrowserAmbientContext.js";
 import type { CuaProductMcpServerResolver } from "#src/cua-permission-broker/index.js";
 import { registerMemoryDiagnosticsProvider } from "#src/memoryDiagnostics.js";
 
@@ -192,6 +197,8 @@ interface CreateZCodeTaskServiceAdapterOptions {
   taskIndexSyncer: ZCodeTaskIndexSyncer;
   settingService?: Pick<ISettingService, "get">;
   cuaProductMcpServerResolver?: CuaProductMcpServerResolver;
+  browserControlExecutor?: BrowserAmbientContextExecutor;
+  defaultWorkspaceRoot?: string;
 }
 
 interface TaskTarget {
@@ -278,6 +285,7 @@ export function createZCodeTaskServiceAdapter(
   const backgroundTaskControlsByTaskKey = new Map<string, ZCodeBackgroundTaskControlItem[]>();
   const streamedTurnText = new Map<string, { messageId?: string; text: string }>();
   const activePromptInputIds = new Map<string, InputId>();
+  const lastTaskErrorByTaskKey = new Map<string, string>();
   const toolProjectionMemoryByTaskKey = new Map<string, ZCodeToolProjectionMemory>();
   const liveToolProjectionsByTaskKey = new Map<string, Map<string, LiveToolProjection>>();
   let liveToolProjectionOrder = 0;
@@ -414,6 +422,7 @@ export function createZCodeTaskServiceAdapter(
     // 新输入开始时必须清掉上一轮 live-only 子工具，避免后续 snapshot 把旧工具补到新回复尾部。
     clearLiveToolProjection(target);
     clearStreamingToolInputCache(target);
+    lastTaskErrorByTaskKey.delete(taskKey(target));
     // ZCode task wrapper 的字段仍叫 traceId，但这里语义已经是单次输入 inputId。
     // 先记录 inputId，后续 ZCode session 事件回投 ZCode Agent 时才能让 UI 终态按输入轮次收口。
     activePromptInputIds.set(taskKey(target), params.traceId);
@@ -1647,6 +1656,11 @@ export function createZCodeTaskServiceAdapter(
     for (const streamEvent of streamEvents) {
       rememberLiveToolProjection(params, streamEvent);
       updateTaskApiRetryFromStreamEvent(params, streamEvent);
+      if (streamEvent.type === "task_error" && streamEvent.error) {
+        lastTaskErrorByTaskKey.set(taskKey(params), streamEvent.error);
+      } else if (streamEvent.type === "task_complete") {
+        lastTaskErrorByTaskKey.delete(taskKey(params));
+      }
       emitTaskEvent(params, streamEvent);
       if (streamEvent.type === "task_complete" || streamEvent.type === "task_error") {
         completeRuntimeCommandForTerminalEvent(params, streamEvent);
@@ -1735,6 +1749,61 @@ export function createZCodeTaskServiceAdapter(
       return;
     }
     agentService.disposeAll();
+  }
+
+  const draftConversationsRoot = resolve(
+    join(
+      options.defaultWorkspaceRoot?.trim() ||
+        process.env["ZCODE_DEFAULT_WORKSPACE_DIR"]?.trim() ||
+        "/workspace",
+      ".zcode",
+      "conversations",
+    ),
+  );
+
+  async function readTaskProjectId(target: {
+    workspacePath: string;
+    workspaceIdentity?: string;
+    taskId: string;
+  }): Promise<string | null | undefined> {
+    try {
+      const db = await taskIndexRepo.getOrganizationDatabase();
+      const row = db
+        .prepare("SELECT project_id FROM tasks WHERE workspace_key=? AND task_id=?")
+        .get(resolveWorkspaceKey(target), target.taskId) as
+        | { project_id: string | null }
+        | undefined;
+      return row ? row.project_id : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async function cleanupEmptyDraftConversationDirectory(
+    workspacePath: string,
+    projectId: string | null | undefined,
+  ): Promise<void> {
+    if (projectId !== null) return;
+    const resolvedWorkspacePath = resolve(workspacePath);
+    if (
+      dirname(resolvedWorkspacePath) !== draftConversationsRoot ||
+      !basename(resolvedWorkspacePath).startsWith("draft-")
+    ) {
+      return;
+    }
+    try {
+      const db = await taskIndexRepo.getOrganizationDatabase();
+      const remaining = db
+        .prepare("SELECT 1 FROM tasks WHERE workspace_path=? AND deleted=0 LIMIT 1")
+        .get(workspacePath);
+      if (remaining !== undefined) return;
+      const entries = await readdir(resolvedWorkspacePath);
+      // 仅当目录完全为空时才回收，避免误删用户遗留产物（含 .DS_Store 也不强删）。
+      if (entries.length !== 0) return;
+      await rmdir(resolvedWorkspacePath);
+    } catch {
+      // best-effort 清理空草稿目录，失败不影响已提交的任务删除结果。
+    }
   }
 
   const service: IZCodeTaskService & {
@@ -3016,6 +3085,7 @@ export function createZCodeTaskServiceAdapter(
     async permanentlyDeleteArchivedTask(params) {
       const execute = options.zcodeAgentService.executeSessionDeletion;
       if (!execute) throw new Error("session-data.unavailable");
+      const projectId = await readTaskProjectId(params);
       if (!(await taskIndexRepo.reservePermanentDeletion(params)))
         return {
           sessionId: params.taskId,
@@ -3034,6 +3104,7 @@ export function createZCodeTaskServiceAdapter(
       if (result.status === "deleted") {
         await taskIndexRepo.completePermanentDeletion(params, result.sessionIds);
         emitWorkspaceTaskListChanged(params, undefined, "task_deleted");
+        await cleanupEmptyDraftConversationDirectory(params.workspacePath, projectId);
       } else if (result.status === "blocked") await taskIndexRepo.releasePermanentDeletion(params);
       return result;
     },
@@ -3046,13 +3117,30 @@ export function createZCodeTaskServiceAdapter(
     },
 
     async deleteArchivedTask(params): Promise<boolean> {
-      const meta = await taskIndexRepo.deleteArchivedTask(params);
-      if (!meta) return false;
+      // 先确认当前处于已归档且未删除，再让 CLI 接受删除事实，最后写 tombstone，
+      // 避免 CLI 失败时 SQLite 已置 deleted=1 导致任务从归档列表消失且无法重试。
+      if (!(await taskIndexRepo.isTaskArchived(params))) return false;
+      const projectId = await readTaskProjectId(params);
       await taskIndexSyncer.mutateSessionFacts(
         { ...params, sessionId: params.taskId },
         { type: "delete" },
       );
-      emitWorkspaceTaskListChanged(params, meta, "task_deleted");
+      const meta = await taskIndexRepo.deleteArchivedTask(params);
+      emitWorkspaceTaskListChanged(params, meta ?? undefined, "task_deleted");
+      await closeTaskBrowserSessionsBestEffort(
+        options.browserControlExecutor,
+        {
+          workspacePath: params.workspacePath,
+          ...(params.workspaceIdentity ? { workspaceIdentity: params.workspaceIdentity } : {}),
+          sessionIds: [params.taskId],
+        },
+        (error) =>
+          logger.warn(undefined, "删除归档任务后回收浏览器会话失败", {
+            taskId: params.taskId,
+            error: error instanceof Error ? error.message : String(error),
+          }),
+      );
+      await cleanupEmptyDraftConversationDirectory(params.workspacePath, projectId);
       return true;
     },
 
@@ -3065,6 +3153,7 @@ export function createZCodeTaskServiceAdapter(
       const taskIds = [...new Set(params.taskIds)];
       if (taskIds.length === 0) return result;
       const startedAt = Date.now();
+      let deletedNoProjectTask = false;
       for (const taskId of taskIds) {
         const target = {
           workspacePath: params.workspacePath,
@@ -3073,15 +3162,19 @@ export function createZCodeTaskServiceAdapter(
         };
         try {
           // 保留逐项事务与归档 guard：一项失败不能回滚其它成功项，也不能提前隐藏失败项。
-          const meta = await taskIndexRepo.deleteArchivedTask(target);
-          if (!meta) {
+          if (!(await taskIndexRepo.isTaskArchived(target))) {
             result.skippedTaskIds.push(taskId);
             continue;
           }
+          const projectId = await readTaskProjectId(target);
           await taskIndexSyncer.mutateSessionFacts(
             { ...target, sessionId: taskId },
             { type: "delete" },
           );
+          await taskIndexRepo.deleteArchivedTask(target);
+          if (projectId === null) {
+            deletedNoProjectTask = true;
+          }
           result.deletedTaskIds.push(taskId);
         } catch (error) {
           result.failedTaskIds.push(taskId);
@@ -3092,6 +3185,22 @@ export function createZCodeTaskServiceAdapter(
         // 根因：循环调用单条接口会逐项广播，驱动 Host 与 UI 各自全量重读。
         // 批次完成只发一次 workspace 事件，仍使所有观察端换代 deleted membership，防止任务复活。
         emitWorkspaceTaskListChanged(params, undefined, "task_deleted");
+        await closeTaskBrowserSessionsBestEffort(
+          options.browserControlExecutor,
+          {
+            workspacePath: params.workspacePath,
+            ...(params.workspaceIdentity ? { workspaceIdentity: params.workspaceIdentity } : {}),
+            sessionIds: result.deletedTaskIds,
+          },
+          (error) =>
+            logger.warn(undefined, "批量删除归档任务后回收浏览器会话失败", {
+              taskIds: result.deletedTaskIds,
+              error: error instanceof Error ? error.message : String(error),
+            }),
+        );
+        if (deletedNoProjectTask) {
+          await cleanupEmptyDraftConversationDirectory(params.workspacePath, null);
+        }
       }
       logger.info(undefined, "[ArchivedTaskDeletion] batch completed", {
         workspaceKey: resolveWorkspaceKey(params),
@@ -3149,6 +3258,19 @@ export function createZCodeTaskServiceAdapter(
     async archiveTask(params): Promise<ZCodeTaskMeta> {
       const meta = await updateIndexedTaskState(params, { archived: true });
       emitWorkspaceTaskListChanged(params, meta, "task_archived");
+      await closeTaskBrowserSessionsBestEffort(
+        options.browserControlExecutor,
+        {
+          workspacePath: params.workspacePath,
+          ...(params.workspaceIdentity ? { workspaceIdentity: params.workspaceIdentity } : {}),
+          sessionIds: [params.taskId],
+        },
+        (error) =>
+          logger.warn(undefined, "手动归档任务后回收浏览器会话失败", {
+            taskId: params.taskId,
+            error: error instanceof Error ? error.message : String(error),
+          }),
+      );
       return meta;
     },
 
@@ -3179,12 +3301,20 @@ export function createZCodeTaskServiceAdapter(
             workspacePath: terminal.target.workspacePath,
             workspaceIdentity: terminal.target.workspaceIdentity,
           };
-          const inputId = activePromptInputIds.get(taskKey(target));
-          listener({
+          const key = taskKey(target);
+          const inputId = activePromptInputIds.get(key);
+          const error =
+            terminal.error?.trim() ||
+            (terminal.kind === "turn.failed" ? lastTaskErrorByTaskKey.get(key)?.trim() : undefined);
+          const payload: ZCodeTaskTerminalOutcome = {
             taskId,
             ...(inputId ? { inputId } : {}),
             outcome: terminal.kind === "turn.failed" ? "failed" : "succeeded",
-          });
+            ...(terminal.interrupted ? { interrupted: true } : {}),
+            ...(error ? { error } : {}),
+            ...(terminal.terminalAt !== undefined ? { terminalAt: terminal.terminalAt } : {}),
+          };
+          listener(payload);
         });
     },
 

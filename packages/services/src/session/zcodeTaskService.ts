@@ -173,6 +173,10 @@ export interface ZCodeTaskTerminalOutcome {
   outcome: "succeeded" | "failed" | "stopped";
   /** 失败时的错误信息。 */
   error?: string;
+  /** 用户主动中断时为 true。 */
+  interrupted?: boolean;
+  /** 终态迁移发生的时间戳（用于合并通知去重）。 */
+  terminalAt?: number;
 }
 
 /** 一次输入轮次已经真正收口，session 可以安全接受下一条输入。 */

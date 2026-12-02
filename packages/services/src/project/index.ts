@@ -125,6 +125,8 @@ const saveProjectSchema = z
 export function createProjectService(options: {
   repository(): Promise<ProjectRepositoryContract>;
   workspaceDirectory: string;
+  /** 无项目草稿会话目录根；独立 Web 本地模式下指向 `<defaultWorkspaceRoot>/.zcode/conversations`。 */
+  draftWorkspaceDirectory?: string;
   ownerHostId?: string;
   directories?: ProjectDirectoryPort;
   /** 只解析现有连接；连接缺失拒绝，不创建替代 Host。 */
@@ -288,13 +290,30 @@ export function createProjectService(options: {
         if (!id) {
           // 草稿 ID 在客户端先落盘；重复点击、回包丢失与重启重试都准备同一目录。
           // 无 draftId 的自动化/Bots 等调用仍独立分配，不能全局复用最近目录。
+          const baseDirectory =
+            options.draftWorkspaceDirectory?.trim() || options.workspaceDirectory;
           const path = join(
-            options.workspaceDirectory,
+            baseDirectory,
             draftId ? `draft-${draftId}` : `${Date.now()}-${randomUUID()}`,
           );
           // 已交付的目录若被移走，只报告缺失；不能用 mkdir 静默重建空目录。
           if (params?.reuseDraft) {
-            if (!(await stat(path)).isDirectory()) throw new Error("project.directory-required");
+            let directoryStat: Awaited<ReturnType<typeof stat>>;
+            try {
+              directoryStat = await stat(path);
+            } catch (error) {
+              if (
+                draftId &&
+                error &&
+                typeof error === "object" &&
+                "code" in error &&
+                error.code === "ENOENT"
+              ) {
+                throw new Error("project.draft-workspace-missing");
+              }
+              throw error;
+            }
+            if (!directoryStat.isDirectory()) throw new Error("project.directory-required");
           } else await mkdir(path, { recursive: true });
           return { workspacePath: path, additionalDirectories: [], projectId: null };
         }
