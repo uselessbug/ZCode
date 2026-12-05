@@ -37,6 +37,10 @@ RUN node --test packages/ui/test/standalone/system-theme.test.mjs
 RUN node scripts/verify-standalone-browser-use.mjs
 
 FROM ci-deps AS build
+# 镜像标签、运行时 ZCODE_APP_VERSION 与 server bundle 的 __ZCODE_VERSION__ 必须同源；
+# 构建参数和仓库根 package.json 不一致时直接失败，避免部署出“标签 4.0.0、agent 0.18.0”的镜像。
+ARG VERSION
+RUN test "$VERSION" = "$(node -p "require('./package.json').version")"
 RUN pnpm --filter @zcode/server... build
 # shared is source-exported and has no build script; the distribution collector
 # nevertheless requires its emitted files. Match the other runtime transpilation.
@@ -54,8 +58,11 @@ RUN ZCODE_CREDENTIAL_SECRET=ci-distribution-smoke-synthetic-secret-not-for-prod 
     node scripts/zcode-distribution-smoke.mjs "$(ls dist/zcode/releases/*/zcode-*.tar.gz)"
 
 FROM node:24.14.0-bookworm-slim@sha256:d8e448a56fc63242f70026718378bd4b00f8c82e78d20eefb199224a4d8e33d8
-ARG VERSION=dev
+ARG VERSION
 ARG REVISION=unknown
+# 产品版本必须由构建方显式传入（CI 取仓库根 package.json），不能默认成 dev；
+# 该值同时写入镜像标签和运行时 ZCODE_APP_VERSION，官方 Start Plan 端点会校验它。
+RUN test -n "$VERSION"
 LABEL org.opencontainers.image.source="https://github.com/uselessbug/ZCode" \
       org.opencontainers.image.version=$VERSION \
       org.opencontainers.image.revision=$REVISION
@@ -107,6 +114,9 @@ ENV HOME=/home/agent \
     ZCODE_WEB_STATIC_ROOT=/app/zcode/web \
     ZCODE_AGENT_SERVER_COMMAND=/usr/local/bin/node \
     ZCODE_AGENT_SERVER_ARGS_JSON='["/app/zcode/agent/zcode.cjs","app-server","--stdio"]' \
+    ZCODE_ENV=production \
+    ZCODE_APP_VERSION=${VERSION} \
+    ZCODE_BUILD_COMMIT_ID=${REVISION} \
     PORT=3030
 WORKDIR /workspace
 EXPOSE 3030
