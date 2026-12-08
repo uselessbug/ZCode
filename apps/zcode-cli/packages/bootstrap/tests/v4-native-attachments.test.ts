@@ -214,48 +214,76 @@ describe("attachment-refs 映射（AttachmentRef → TurnAttachment）", () => {
     ]);
   });
 
-  it("文本 artifact URI ref：读回并解码为 ≤64KiB 文本内容（旧 decodeTextProtocolAttachment 语义）", async () => {
+  it("普通文件 artifact URI ref：统一透传 URI 与展示元信息（含 0 字节文件、二进制与超 64KiB，不提前解码也不冒充本地路径）", async () => {
     const rawApp = makeApp();
-    const mapped = await mapAttachmentRefsToTurnAttachments(
-      rawApp as unknown as V4SessionRecordView["app"],
-      [{ ref: "zcode-artifact://a1", fileName: "paste.txt", mime: "text/plain", bytes: 11 }],
-    );
-    expect(rawApp.readToolResultArtifact).toHaveBeenCalledWith("zcode-artifact://a1");
-    expect(mapped?.[0]).toMatchObject({
-      content: "hello world",
-      path: "paste.txt",
-      type: "file",
-    });
-  });
-
-  it("超限/读取失败的非图片 artifact ref：降级为仅展示元信息（不让发送整体失败）", async () => {
-    const rawApp = makeApp({
-      readToolResultArtifact: vi.fn().mockRejectedValue(new Error("gone")),
-    });
     const app = rawApp as unknown as V4SessionRecordView["app"];
-    const oversized = await mapAttachmentRefsToTurnAttachments(app, [
+    const mapped = await mapAttachmentRefsToTurnAttachments(app, [
+      { ref: "zcode-artifact://a1", fileName: "paste.txt", mime: "text/plain", bytes: 11 },
+      { ref: "zcode-artifact://empty", fileName: "empty.txt", mime: "text/plain", bytes: 0 },
       {
         ref: "zcode-artifact://big",
-        fileName: "big.txt",
+        fileName: "big.log",
         mime: "text/plain",
-        bytes: 65 * 1024,
+        bytes: 100 * 1024,
+      },
+      {
+        ref: "zcode-artifact://zip-1",
+        fileName: "bundle.zip",
+        mime: "application/zip",
+        bytes: 1024,
+      },
+      {
+        ref: "zcode-artifact://clip-1",
+        fileName: "clipboard.txt",
+        mime: "text/plain",
+        bytes: 80_000,
+        sourceKind: "clipboard-text",
+        messageCount: 3,
       },
     ]);
-    expect(oversized?.[0]).toEqual({
-      type: "file",
-      filename: "big.txt",
-      mimeType: "text/plain",
-      sizeBytes: 65 * 1024,
-    });
-    const unreadable = await mapAttachmentRefsToTurnAttachments(app, [
-      { ref: "zcode-artifact://a1", fileName: "gone.txt", mime: "text/plain", bytes: 4 },
+    expect(rawApp.readToolResultArtifact).not.toHaveBeenCalled();
+    expect(mapped).toEqual([
+      {
+        content: "zcode-artifact://a1",
+        type: "file",
+        filename: "paste.txt",
+        mimeType: "text/plain",
+        sizeBytes: 11,
+      },
+      {
+        content: "zcode-artifact://empty",
+        type: "file",
+        filename: "empty.txt",
+        mimeType: "text/plain",
+        sizeBytes: 0,
+      },
+      {
+        content: "zcode-artifact://big",
+        type: "file",
+        filename: "big.log",
+        mimeType: "text/plain",
+        sizeBytes: 100 * 1024,
+      },
+      {
+        content: "zcode-artifact://zip-1",
+        type: "file",
+        filename: "bundle.zip",
+        mimeType: "application/zip",
+        sizeBytes: 1024,
+      },
+      {
+        content: "zcode-artifact://clip-1",
+        type: "file",
+        filename: "clipboard.txt",
+        mimeType: "text/plain",
+        sizeBytes: 80_000,
+        sourceKind: "clipboard-text",
+        messageCount: 3,
+      },
     ]);
-    expect(unreadable?.[0]).toEqual({
-      type: "file",
-      filename: "gone.txt",
-      mimeType: "text/plain",
-      sizeBytes: 4,
-    });
+    for (const item of mapped ?? []) {
+      expect(item.path).toBeUndefined();
+    }
   });
 
   it("空/缺省 → undefined；isUriAttachmentRef 区分 scheme:// 与本地路径（含 Windows 盘符）", async () => {
@@ -394,6 +422,7 @@ describe("gateway v4 chunked attachment transaction", () => {
         maxBytes: number;
         messageId?: string;
         attachmentIndex?: number;
+        allowGeneric?: boolean;
       },
     ) => Promise<{ bytes: Uint8Array; mediaType: string }>;
     resolveSessionAttachmentPreviewSource?: (
@@ -1418,6 +1447,43 @@ describe("gateway v4 chunked attachment transaction", () => {
     await expect(
       gateway.attachmentRead({ sessionId: "s1", ref: pathRef.ref, offset: 4, limit: 100 }),
     ).rejects.toThrow("fault.attachment.previewRangeInvalid");
+    gateway.dispose();
+  });
+
+  it("conversationAttachmentRead 透传 allowGeneric=true 以读取非媒体上传附件", async () => {
+    const zipBytes = Buffer.from("PK\x03\x04demo");
+    const zipRef = {
+      ref: "zcode-artifact://zip-share",
+      fileName: "bundle.zip",
+      mime: "application/zip",
+      bytes: zipBytes.byteLength,
+    };
+    const read = vi.fn().mockResolvedValue({
+      bytes: zipBytes,
+      mediaType: "application/zip",
+    });
+    const gateway = makeGateway({ readSessionAttachment: read });
+    ingestAttachmentRow(gateway, [zipRef]);
+
+    const result = await gateway.conversationAttachmentRead({
+      sessionId: "s1",
+      ref: zipRef.ref,
+      target: { rowId: 2, entityId: "message-preview" },
+      attachmentIndex: 0,
+      offset: 0,
+      limit: 100,
+    });
+
+    expect(read).toHaveBeenCalledWith("s1", {
+      ref: zipRef.ref,
+      mime: "application/zip",
+      maxBytes: PROTOCOL_V4_LIMITS.attachmentPreviewMaxBytes,
+      messageId: "message-preview",
+      attachmentIndex: 0,
+      allowGeneric: true,
+    });
+    expect(Buffer.from(result.dataBase64, "base64")).toEqual(zipBytes);
+    expect(result.mediaType).toBe("application/zip");
     gateway.dispose();
   });
 });

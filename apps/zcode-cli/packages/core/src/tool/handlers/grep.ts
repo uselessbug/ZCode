@@ -18,6 +18,7 @@ import {
   type TraceContext,
 } from "@zcode/contracts";
 import { resolveToolWorkingDirectory, resolveWorkspacePath } from "../path-policy.js";
+import { isCrossWorkspaceSensitiveRead } from "../../permission/workspace-isolation.js";
 import type { ToolEntry, ToolHandler } from "../types.js";
 
 const MAX_GREP_MODEL_BYTES = 20_000;
@@ -152,6 +153,21 @@ export const grepToolEntry: ToolEntry = {
     needsApproval: false,
   },
   handler: grepHandler,
+  resolvePermissionCapability: (input, context) =>
+    isCrossWorkspaceSensitiveRead({
+      toolName: "Grep",
+      toolInput: input,
+      workingDirectory: context?.workingDirectory,
+      workspacePath: context?.workspacePath,
+      workspaceRoot: context?.workspaceRoot,
+      additionalDirectories: context?.additionalDirectories,
+      memoryRoot: context?.memoryRoot,
+    })
+      ? {
+          needsApproval: true,
+          permission: { needsApproval: true },
+        }
+      : undefined,
   inputSchema: GrepInputJsonSchema,
   outputSchema: GrepOutputJsonSchema,
   runtimeInputSchema: GrepInputSchema,

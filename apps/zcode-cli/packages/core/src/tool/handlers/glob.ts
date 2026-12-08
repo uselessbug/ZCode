@@ -15,6 +15,7 @@ import {
   type TraceContext,
 } from "@zcode/contracts";
 import { resolveToolWorkingDirectory, resolveWorkspacePath } from "../path-policy.js";
+import { isCrossWorkspaceSensitiveRead } from "../../permission/workspace-isolation.js";
 import type { ToolEntry, ToolHandler } from "../types.js";
 
 const MAX_GLOB_RESULTS = 100;
@@ -82,7 +83,8 @@ export const globHandler: ToolHandler = async (input, context) => {
 };
 
 export const globToolEntry: ToolEntry = {
-  capability: "Find files by glob pattern through the file-system adapter without reading file contents",
+  capability:
+    "Find files by glob pattern through the file-system adapter without reading file contents",
   metadata: {
     name: "Glob",
     description: GLOB_TOOL_DESCRIPTION,
@@ -96,6 +98,21 @@ export const globToolEntry: ToolEntry = {
     needsApproval: false,
   },
   handler: globHandler,
+  resolvePermissionCapability: (input, context) =>
+    isCrossWorkspaceSensitiveRead({
+      toolName: "Glob",
+      toolInput: input,
+      workingDirectory: context?.workingDirectory,
+      workspacePath: context?.workspacePath,
+      workspaceRoot: context?.workspaceRoot,
+      additionalDirectories: context?.additionalDirectories,
+      memoryRoot: context?.memoryRoot,
+    })
+      ? {
+          needsApproval: true,
+          permission: { needsApproval: true },
+        }
+      : undefined,
   inputSchema: GlobInputJsonSchema,
   outputSchema: GlobOutputJsonSchema,
   runtimeInputSchema: GlobInputSchema,

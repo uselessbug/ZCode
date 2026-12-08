@@ -93,6 +93,7 @@ function resolvePermissionFlowContext(
     ...preparedContext,
     mode,
     workingDirectory: preparedContext?.workingDirectory ?? deps.getWorkingDirectory(),
+    workspacePath: preparedContext?.workspacePath ?? deps.getWorkspacePath?.(),
     workspaceRoot: preparedContext?.workspaceRoot ?? deps.getWorkspaceRoot(),
   };
 }
@@ -121,6 +122,10 @@ function checkStaticToolPermission(
       prePlanMode: deps.sessionModePort?.getPrePlanMode(),
       // 草稿预批与实际工具输入共用已准备的 cwd，不能在合并 Guarded 时漏传。
       workingDirectory: context.workingDirectory,
+      workspacePath: context.workspacePath,
+      workspaceRoot: context.workspaceRoot,
+      additionalDirectories: context.additionalDirectories,
+      memoryRoot: context.memoryRoot ?? deps.getMemoryRoot?.(),
     },
     resolveRuntimePermissionCapability(entry, executionInput, context),
     input.projectRules,

@@ -36,6 +36,7 @@ import {
 } from "@zcode/contracts";
 import { levenshteinDistance } from "../levenshtein.js";
 import { resolveWorkspacePath } from "../path-policy.js";
+import { isCrossWorkspaceSensitiveRead } from "../../permission/workspace-isolation.js";
 import {
   findLatestReadFileState,
   normalizeReadFileStateMtimeMs,
@@ -518,6 +519,21 @@ export const readToolEntry: ToolEntry = {
   },
   handler: readHandler,
   validateInput: validateReadInput,
+  resolvePermissionCapability: (input, context) =>
+    isCrossWorkspaceSensitiveRead({
+      toolName: "Read",
+      toolInput: input,
+      workingDirectory: context?.workingDirectory,
+      workspacePath: context?.workspacePath,
+      workspaceRoot: context?.workspaceRoot,
+      additionalDirectories: context?.additionalDirectories,
+      memoryRoot: context?.memoryRoot,
+    })
+      ? {
+          needsApproval: true,
+          permission: { needsApproval: true },
+        }
+      : undefined,
   resolveModelContract: (context) => ({
     description: resolveReadProviderDescription(READ_PROVIDER_DESCRIPTION, context),
     inputSchema: resolveReadInputSchema(context),

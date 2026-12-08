@@ -5,42 +5,35 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   createManagedCdpBrowserRuntime,
+  DEFAULT_MAX_RELEASED_SESSIONS,
+  DEFAULT_RELEASED_SESSION_TTL_MS,
   isAllowedManagedBrowserUrl,
   resolveInstalledBrowserExecutable,
   validateExplicitBrowserExecutable,
 } from "../src/browser/index.js";
 
 describe("managed CDP browser adapter", () => {
-  it("advertises a real cdp descriptor only after launch", async () => {
-    let launched = 0;
-    let closed = 0;
-    const listeners = new Map<string, () => void>();
-    const fakeBrowser = {
-      close: async () => {
-        closed += 1;
-        listeners.get("disconnected")?.();
-      },
-      isConnected: () => true,
-      on: (event: string, listener: () => void) => listeners.set(event, listener),
-    };
+  it("advertises a real cdp descriptor without launching Chromium until first execute", async () => {
+    const fake = createFakePlaywright();
     const runtime = createManagedCdpBrowserRuntime({
-      loadPlaywright: async () =>
-        ({
+      loadPlaywright: async () => {
+        const loaded = await fake.loadPlaywright();
+        return {
           chromium: {
-            executablePath: () => process.execPath,
+            ...loaded.chromium,
             launch: async (options: { args?: string[]; headless?: boolean }) => {
-              launched += 1;
               expect(options.headless).toBe(true);
               expect(options.args).not.toContain("--no-sandbox");
-              return fakeBrowser;
+              return await loaded.chromium.launch(options);
             },
           },
-        }) as never,
+        } as never;
+      },
     });
 
     const descriptors = await runtime.browserControlPort.list({ sessionId: "session-test" });
 
-    expect(launched).toBe(1);
+    expect(fake.launchCount()).toBe(0);
     expect(descriptors).toHaveLength(1);
     expect(descriptors[0]).toMatchObject({
       type: "cdp",
@@ -50,8 +43,17 @@ describe("managed CDP browser adapter", () => {
     expect(descriptors[0]?.id).toMatch(/^cdp:/u);
     expect(descriptors[0]?.apiSupportOverrides?.["BrowserUser.openTabs"]).toBe(false);
 
+    const tab = await runtime.browserControlPort.execute({
+      browserGeneration: descriptors[0]!.generation,
+      browserId: descriptors[0]!.id,
+      command: { method: "newTab" },
+      sessionId: "session-test",
+    });
+    expect(tab.ok).toBe(true);
+    expect(fake.launchCount()).toBe(1);
+
     await runtime.close();
-    expect(closed).toBe(1);
+    expect(fake.browserCloseCount()).toBe(1);
   });
 
   it("requires an absolute executable path and validates executability", () => {
@@ -144,6 +146,12 @@ describe("managed CDP browser adapter", () => {
     const fake = createFakePlaywright();
     const runtime = createManagedCdpBrowserRuntime({ loadPlaywright: fake.loadPlaywright });
     const [first] = await runtime.browserControlPort.list({ sessionId: "session-a" });
+    await runtime.browserControlPort.execute({
+      browserGeneration: first!.generation,
+      browserId: first!.id,
+      command: { method: "newTab" },
+      sessionId: "session-a",
+    });
     fake.disconnect();
 
     const stale = await runtime.browserControlPort.execute({
@@ -153,10 +161,17 @@ describe("managed CDP browser adapter", () => {
       sessionId: "session-a",
     });
     const [second] = await runtime.browserControlPort.list({ sessionId: "session-a" });
+    const recovered = await runtime.browserControlPort.execute({
+      browserGeneration: second!.generation,
+      browserId: second!.id,
+      command: { method: "newTab" },
+      sessionId: "session-a",
+    });
 
     expect(stale).toMatchObject({ ok: false, error: { code: "backend_unavailable" } });
     expect(second?.id).toBe(first?.id);
     expect(second?.generation).toBe((first?.generation ?? 0) + 1);
+    expect(recovered.ok).toBe(true);
     expect(fake.launchCount()).toBe(2);
     await runtime.close();
   });
@@ -281,11 +296,21 @@ describe("managed CDP browser adapter", () => {
           },
         }) as never,
     });
-    const listPromise = runtime.browserControlPort.list({ sessionId: "session-a" });
+    const [descriptor] = await runtime.browserControlPort.list({ sessionId: "session-a" });
+    const execPromise = runtime.browserControlPort.execute({
+      browserGeneration: descriptor!.generation,
+      browserId: descriptor!.id,
+      command: { method: "newTab" },
+      sessionId: "session-a",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
     const closePromise = runtime.close();
     finishLaunch?.(browser);
 
-    await expect(listPromise).rejects.toThrow(/runtime is closed/u);
+    await expect(execPromise).resolves.toMatchObject({
+      ok: false,
+      error: { code: "cancelled" },
+    });
     await closePromise;
     expect(closeCount).toBe(1);
   });
@@ -321,7 +346,7 @@ describe("managed CDP browser adapter", () => {
       closeTimeoutMs: 20,
       loadPlaywright: fake.loadPlaywright,
     });
-    await runtime.browserControlPort.list({ sessionId: "session-a" });
+    await openTab(runtime, "session-a");
 
     const startedAt = Date.now();
     await runtime.close();
@@ -343,12 +368,261 @@ describe("managed CDP browser adapter", () => {
         }) as never,
     });
 
-    const error = await runtime.browserControlPort
-      .list({ sessionId: "session-a" })
-      .catch((reason: unknown) => reason);
-    expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message).toMatch(/Managed headless Chromium is unavailable/u);
-    expect((error as Error).message).not.toMatch(/49152|profile-secret/u);
+    const [descriptor] = await runtime.browserControlPort.list({ sessionId: "session-a" });
+    const result = await runtime.browserControlPort.execute({
+      browserGeneration: descriptor!.generation,
+      browserId: descriptor!.id,
+      command: { method: "newTab" },
+      sessionId: "session-a",
+    });
+    expect(result).toMatchObject({ ok: false, error: { code: "backend_unavailable" } });
+    expect(result.error?.message).toMatch(/Managed headless Chromium is unavailable/u);
+    expect(result.error?.message).not.toMatch(/49152|profile-secret/u);
+    await runtime.close();
+  });
+
+  it("tightens default idle pool limits to max 3 released sessions and 10 minute TTL", async () => {
+    expect(DEFAULT_MAX_RELEASED_SESSIONS).toBe(3);
+    expect(DEFAULT_RELEASED_SESSION_TTL_MS).toBe(10 * 60 * 1000);
+
+    const fake = createFakePlaywright();
+    const runtime = createManagedCdpBrowserRuntime({ loadPlaywright: fake.loadPlaywright });
+    const [descriptor] = await runtime.browserControlPort.list({ sessionId: "s-1" });
+
+    for (const sessionId of ["s-1", "s-2", "s-3", "s-4"]) {
+      await runtime.browserControlPort.execute({
+        browserGeneration: descriptor!.generation,
+        browserId: descriptor!.id,
+        command: { method: "newTab" },
+        sessionId,
+      });
+    }
+
+    await runtime.releaseSession?.("s-1");
+    await runtime.releaseSession?.("s-2");
+    await runtime.releaseSession?.("s-3");
+    expect(fake.contexts[0]?.closed).toBe(false);
+    expect(fake.contexts[1]?.closed).toBe(false);
+    expect(fake.contexts[2]?.closed).toBe(false);
+
+    // 4th released session exceeds default max=3 -> evicts oldest (s-1) while keeping s-2..s-4.
+    await runtime.releaseSession?.("s-4");
+    expect(fake.contexts[0]?.closed).toBe(true);
+    expect(fake.contexts[1]?.closed).toBe(false);
+    expect(fake.contexts[2]?.closed).toBe(false);
+    expect(fake.contexts[3]?.closed).toBe(false);
+
+    await runtime.close();
+  });
+
+  it("releases a session without closing its context and resumes it on subsequent list/execute", async () => {
+    const fake = createFakePlaywright();
+    const runtime = createManagedCdpBrowserRuntime({
+      loadPlaywright: fake.loadPlaywright,
+      maxReleasedSessions: 4,
+      releasedSessionIdleTtlMs: 30_000,
+    });
+    const [descriptor] = await runtime.browserControlPort.list({ sessionId: "session-a" });
+    await runtime.browserControlPort.execute({
+      browserGeneration: descriptor!.generation,
+      browserId: descriptor!.id,
+      command: { method: "newTab" },
+      sessionId: "session-a",
+    });
+    await runtime.browserControlPort.execute({
+      browserGeneration: descriptor!.generation,
+      browserId: descriptor!.id,
+      command: { method: "navigate", url: "https://example.test/page" },
+      sessionId: "session-a",
+    });
+
+    await runtime.releaseSession?.("session-a");
+    expect(fake.contexts).toHaveLength(1);
+    expect(fake.contexts[0]?.closed).toBe(false);
+    expect(fake.browserCloseCount()).toBe(0);
+
+    // 再次 list/execute 复用原 BrowserContext 与原页面
+    await runtime.browserControlPort.list({ sessionId: "session-a" });
+    const tabsResult = await runtime.browserControlPort.execute({
+      browserGeneration: descriptor!.generation,
+      browserId: descriptor!.id,
+      command: { method: "list" },
+      sessionId: "session-a",
+    });
+    expect(tabsResult.ok).toBe(true);
+    expect(tabsResult.tabs).toHaveLength(1);
+    expect(tabsResult.tabs?.[0]?.url).toBe("https://example.test/page");
+    expect(fake.contexts).toHaveLength(1);
+
+    await runtime.browserControlPort.closeSession?.({ sessionId: "session-a" });
+    expect(fake.contexts[0]?.closed).toBe(true);
+    expect(fake.browserCloseCount()).toBe(1);
+  });
+
+  it("evicts only LRU released sessions above maxReleasedSessions without evicting active sessions", async () => {
+    const fake = createFakePlaywright();
+    const runtime = createManagedCdpBrowserRuntime({
+      loadPlaywright: fake.loadPlaywright,
+      maxReleasedSessions: 2,
+      releasedSessionIdleTtlMs: 30_000,
+    });
+    const [descriptor] = await runtime.browserControlPort.list({ sessionId: "active-session" });
+
+    for (const sessionId of ["active-session", "rel-a", "rel-b", "rel-c"]) {
+      await runtime.browserControlPort.execute({
+        browserGeneration: descriptor!.generation,
+        browserId: descriptor!.id,
+        command: { method: "newTab" },
+        sessionId,
+      });
+    }
+
+    await runtime.releaseSession?.("rel-a");
+    await runtime.releaseSession?.("rel-b");
+    expect(fake.contexts[1]?.closed).toBe(false);
+    expect(fake.contexts[2]?.closed).toBe(false);
+
+    // 释放第三个已释放会话超出 maxReleasedSessions=2：应按 LRU 关闭 rel-a，但绝不驱逐 active-session
+    await runtime.releaseSession?.("rel-c");
+    expect(fake.contexts[0]?.closed).toBe(false);
+    expect(fake.contexts[1]?.closed).toBe(true);
+    expect(fake.contexts[2]?.closed).toBe(false);
+    expect(fake.contexts[3]?.closed).toBe(false);
+
+    await runtime.close();
+    expect(fake.contexts.every((c) => c.closed)).toBe(true);
+  });
+
+  it("closes released idle sessions automatically after releasedSessionIdleTtlMs", async () => {
+    const fake = createFakePlaywright();
+    const runtime = createManagedCdpBrowserRuntime({
+      loadPlaywright: fake.loadPlaywright,
+      maxReleasedSessions: 4,
+      releasedSessionIdleTtlMs: 30,
+    });
+    const [descriptor] = await runtime.browserControlPort.list({ sessionId: "session-ttl" });
+    await runtime.browserControlPort.execute({
+      browserGeneration: descriptor!.generation,
+      browserId: descriptor!.id,
+      command: { method: "newTab" },
+      sessionId: "session-ttl",
+    });
+
+    await runtime.releaseSession?.("session-ttl");
+    expect(fake.contexts[0]?.closed).toBe(false);
+
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    expect(fake.contexts[0]?.closed).toBe(true);
+    expect(fake.browserCloseCount()).toBe(1);
+    await runtime.close();
+  });
+
+  it("does not deadlock when releaseSession(A) and duplicate releaseSession(B) run concurrently with maxReleasedSessions=1", async () => {
+    const fake = createFakePlaywright();
+    const runtime = createManagedCdpBrowserRuntime({
+      loadPlaywright: fake.loadPlaywright,
+      maxReleasedSessions: 1,
+      releasedSessionIdleTtlMs: 30_000,
+    });
+    const [descriptor] = await runtime.browserControlPort.list({ sessionId: "sess-a" });
+    await runtime.browserControlPort.execute({
+      browserGeneration: descriptor!.generation,
+      browserId: descriptor!.id,
+      command: { method: "newTab" },
+      sessionId: "sess-a",
+    });
+    await runtime.browserControlPort.execute({
+      browserGeneration: descriptor!.generation,
+      browserId: descriptor!.id,
+      command: { method: "newTab" },
+      sessionId: "sess-b",
+    });
+
+    await runtime.releaseSession?.("sess-b");
+    expect(fake.contexts[1]?.closed).toBe(false);
+
+    // 并发调用 releaseSession(A) 与重复 releaseSession(B)：必须在有限时间内完成且正确淘汰 B、保留 A
+    await Promise.race([
+      Promise.all([runtime.releaseSession?.("sess-a"), runtime.releaseSession?.("sess-b")]),
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error("concurrent releaseSession deadlocked")), 1_000),
+      ),
+    ]);
+
+    expect(fake.contexts[0]?.closed).toBe(false);
+    expect(fake.contexts[1]?.closed).toBe(true);
+    await runtime.close();
+  });
+
+  it("does not close the browser during idle TTL eviction while another session is creating a context", async () => {
+    let contextCallCount = 0;
+    let resolveSecondContext: (() => void) | undefined;
+    let markSecondContextStarted: (() => void) | undefined;
+    const secondContextStarted = new Promise<void>((resolve) => {
+      markSecondContextStarted = resolve;
+    });
+    const secondContextGate = new Promise<void>((resolve) => {
+      resolveSecondContext = resolve;
+    });
+
+    const baseFake = createFakePlaywright();
+    const runtime = createManagedCdpBrowserRuntime({
+      maxReleasedSessions: 4,
+      releasedSessionIdleTtlMs: 25,
+      loadPlaywright: async () => {
+        const loaded = await baseFake.loadPlaywright();
+        return {
+          chromium: {
+            ...loaded.chromium,
+            launch: async (opts: unknown) => {
+              const browser = await loaded.chromium.launch(opts as never);
+              const originalNewContext = browser.newContext.bind(browser);
+              browser.newContext = async (contextOpts?: Record<string, unknown>) => {
+                contextCallCount += 1;
+                if (contextCallCount === 2) {
+                  markSecondContextStarted?.();
+                  await secondContextGate;
+                }
+                return await originalNewContext(contextOpts);
+              };
+              return browser;
+            },
+          },
+        } as never;
+      },
+    });
+
+    const [descriptor] = await runtime.browserControlPort.list({ sessionId: "sess-a" });
+    await runtime.browserControlPort.execute({
+      browserGeneration: descriptor!.generation,
+      browserId: descriptor!.id,
+      command: { method: "newTab" },
+      sessionId: "sess-a",
+    });
+
+    // Start sess-b context creation (blocks inside newContext)
+    const sessBPromise = runtime.browserControlPort.execute({
+      browserGeneration: descriptor!.generation,
+      browserId: descriptor!.id,
+      command: { method: "newTab" },
+      sessionId: "sess-b",
+    });
+    await secondContextStarted;
+
+    // Release sess-a and let its TTL expire while sess-b's newContext is still in flight
+    await runtime.releaseSession?.("sess-a");
+    await new Promise((resolve) => setTimeout(resolve, 70));
+
+    expect(baseFake.contexts[0]?.closed).toBe(true);
+    expect(baseFake.browserCloseCount()).toBe(0);
+
+    resolveSecondContext?.();
+    const sessBResult = await sessBPromise;
+    expect(sessBResult.ok).toBe(true);
+    expect(baseFake.browserCloseCount()).toBe(0);
+
+    await runtime.browserControlPort.closeSession?.({ sessionId: "sess-b" });
+    expect(baseFake.browserCloseCount()).toBe(1);
     await runtime.close();
   });
 });

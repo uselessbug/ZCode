@@ -398,6 +398,7 @@ export interface V4GatewayHost {
       maxBytes: number;
       messageId?: string;
       attachmentIndex?: number;
+      allowGeneric?: boolean;
     },
   ): Promise<{ bytes: Uint8Array; mediaType: string }>;
   /** Share 选择阶段的 userInput 附件 metadata stat；gateway 先完成 row/index 授权。 */
@@ -2590,6 +2591,7 @@ export class ConversationV4Gateway {
       maxBytes,
       ...(messageId ? { messageId } : {}),
       ...(attachmentIndex !== undefined ? { attachmentIndex } : {}),
+      ...(allowGeneric ? { allowGeneric: true } : {}),
     })
       .then((result) => {
         const resultMime = result.mediaType.split(";", 1)[0]?.trim().toLowerCase() ?? "";

@@ -86,6 +86,7 @@ export class ToolExecutorImpl implements ToolExecutor {
       getBashShellSelection: options.getBashShellSelection,
       getWorkingDirectory: options.getWorkingDirectory ?? (() => options.workingDirectory ?? "."),
       setWorkingDirectory: options.setWorkingDirectory,
+      getWorkspacePath: options.getWorkspacePath ?? (() => options.workspacePath),
       getWorkspaceRoot:
         options.getWorkspaceRoot ??
         (() =>
@@ -93,6 +94,7 @@ export class ToolExecutorImpl implements ToolExecutor {
           options.getWorkingDirectory?.() ??
           options.workingDirectory ??
           "."),
+      additionalDirectories: options.additionalDirectories,
       workspaceIdentity: options.workspaceIdentity,
       workspaceKey: options.workspaceKey,
       remoteSessionId: options.remoteSessionId,

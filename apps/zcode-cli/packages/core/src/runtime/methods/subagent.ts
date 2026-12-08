@@ -372,6 +372,9 @@ export function createDefaultSubagentPort(
               agentPrompt: agentPrompt ?? "",
               ...(agentsMdInstructions ? { userInstructions: agentsMdInstructions } : {}),
             },
+            ...(this.config.additionalDirectories
+              ? { additionalDirectories: this.config.additionalDirectories }
+              : {}),
             agentName: `zcode-${request.agentType}`,
             maxTurns: request.maxTurns ?? this.config.subagents?.maxTurns ?? 4,
             parentSessionId: this.sessionId,
