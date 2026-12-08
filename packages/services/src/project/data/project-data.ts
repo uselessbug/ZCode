@@ -12,6 +12,21 @@ import type {
 
 const idsSchema = z.array(z.string().min(1)).min(1);
 
+function isSharedDraftMemoryDirectory(directoryPath: string): boolean {
+  const normalized = directoryPath.replace(/\\/g, "/").replace(/\/+$/, "");
+  const slashIndex = normalized.lastIndexOf("/");
+  if (slashIndex < 0) return false;
+  const parent = normalized.slice(0, slashIndex);
+  const name = normalized.slice(slashIndex + 1);
+  if (!name.startsWith("draft-")) return false;
+  return (
+    parent === ".zcode/conversations" ||
+    parent === ".zcode/workspace" ||
+    parent.endsWith("/.zcode/conversations") ||
+    parent.endsWith("/.zcode/workspace")
+  );
+}
+
 /**
  * 每个项目可删除的目录 = roots ∪ 会话 cwd，扣除仍被范围外的项目作为 root、或被范围外
  * 任务作为 cwd 使用的目录（共享目录的记忆与检查点保留）。同批多个项目共享的目录只分给第一个。
@@ -45,7 +60,7 @@ function deletableDirectories(
         ...rows.readProjectTaskRefs(id).map((task) => task.cwd),
       ];
       const directories = [...new Set(candidates)].filter(
-        (path) => !inUse.has(path) && !assigned.has(path),
+        (path) => !inUse.has(path) && !assigned.has(path) && !isSharedDraftMemoryDirectory(path),
       );
       for (const path of directories) assigned.add(path);
       return [id, directories];

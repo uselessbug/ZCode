@@ -11,6 +11,7 @@ import { createNodeWebSocket } from "@hono/node-ws";
 import type { WebSocket } from "ws";
 import {
   Emitter,
+  Event,
   VSBuffer,
   SocketProtocol,
   ChannelServer,
@@ -23,15 +24,35 @@ import { TOPIC_RESOURCE_RELAY_CHANNEL } from "@zcode/shared";
 import {
   ServiceCollection,
   IZCodeAgentService,
+  IZCodeTaskService,
   createZCodeAgentConnectionScope,
   IBotsService,
+  IManagedWorktreeInventoryService,
+  IManagedWorktreeService,
   IProviderProvisioningTargetService,
+  ITerminalService,
+  IWebPushService,
+  WebPushValidationError,
 } from "@zcode/services";
+import {
+  WEB_PUSH_API_CONFIG_PATH,
+  WEB_PUSH_API_SUBSCRIPTIONS_PATH,
+  WEB_PUSH_API_UNSUBSCRIBE_PATH,
+  WEB_PUSH_MANIFEST_PATH,
+  WEB_PUSH_SERVICE_WORKER_PATH,
+  webPushSubscribeRequestSchema,
+  webPushUnsubscribeRequestSchema,
+} from "@zcode/shared/web-push";
 import {
   botProviders,
   formatLogPrefix,
+  generateTraceId,
   serverRemoteInfoOutputSchema,
   SERVER_REMOTE_PROTOCOL_VERSION,
+  STANDALONE_TERMINAL_OWNER_CLOSE_API_PATH,
+  STANDALONE_TERMINAL_OWNER_CLOSE_CODE,
+  STANDALONE_TERMINAL_OWNER_SUBPROTOCOL,
+  STANDALONE_TERMINAL_OWNER_SUBPROTOCOL_PREFIX,
   ZCODE_RPC_HOST_CAPABILITY_HEADER,
   ZCODE_COMPATIBILITY_MANIFEST,
   ZCODE_VERSION,
@@ -40,7 +61,12 @@ import {
   type ServerRemoteWorkspaceInfo,
 } from "@zcode/shared";
 import {
+  createStandaloneTerminalOwners,
+  createTerminalScope,
   SourceServerWorkspaceIdentityChannelServer,
+  type StandaloneTerminalConnectionLease,
+  type StandaloneTerminalOwnerBindRequest,
+  type StandaloneTerminalOwners,
   type SourceServerWorkspaceIdentityMapper,
 } from "@zcode/services/node";
 import { createHostCapabilityStore } from "./hostCapability.js";
@@ -87,12 +113,47 @@ function wrapWebSocket(ws: WebSocket): ISocket {
 const log = (...args: unknown[]) =>
   console.log(formatLogPrefix("zcode-server:http", process.pid), ...args);
 
+const STANDALONE_TERMINAL_WS_PING_INTERVAL_MS = 15_000;
+const STANDALONE_TERMINAL_TOKEN_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
+
+function parseStandaloneTerminalOwnerSubprotocol(
+  headerValue: string | undefined,
+): StandaloneTerminalOwnerBindRequest | { kind: "none" } | { kind: "invalid" } {
+  if (headerValue === undefined) {
+    return { kind: "none" };
+  }
+  const protocols = headerValue
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+  if (protocols.length !== 1) {
+    return { kind: "invalid" };
+  }
+  const protocol = protocols[0];
+  if (protocol === STANDALONE_TERMINAL_OWNER_SUBPROTOCOL) {
+    return { kind: "fresh" };
+  }
+  if (!protocol?.startsWith(STANDALONE_TERMINAL_OWNER_SUBPROTOCOL_PREFIX)) {
+    return { kind: "invalid" };
+  }
+  const resumeToken = protocol.slice(STANDALONE_TERMINAL_OWNER_SUBPROTOCOL_PREFIX.length);
+  if (!STANDALONE_TERMINAL_TOKEN_PATTERN.test(resumeToken)) {
+    return { kind: "invalid" };
+  }
+  return { kind: "resume", resumeToken };
+}
+
 function setupChannelServer(
   ws: WebSocket,
   services: ServiceCollection,
   clientMode: "desktop-continuous" | "web-remote-replayable",
   workspaceIdentityMapper?: SourceServerWorkspaceIdentityMapper,
   resourcePeers?: TopicResourcePeers,
+  localHostMode = false,
+  standaloneTerminalOwner?: {
+    owners: StandaloneTerminalOwners;
+    request: StandaloneTerminalOwnerBindRequest;
+  },
 ) {
   const socket = wrapWebSocket(ws);
   const protocol = new SocketProtocol(socket);
@@ -131,8 +192,132 @@ function setupChannelServer(
       },
     });
   }
+  // 受管 worktree 仅在受信 Desktop Host 或启用本地独立 Web 宿主时暴露；
+  // 普通远控终端客户端一律拒绝 worktree.local-only。
+  if (clientMode !== "desktop-continuous" && !localHostMode) {
+    const rejectLocalOnly = async (): Promise<never> => {
+      throw new Error("worktree.local-only");
+    };
+    if (services.getOptional(IManagedWorktreeService)) {
+      const disabledManagedWorktreeService: IManagedWorktreeService = {
+        startNewTask: rejectLocalOnly,
+        forkToWorktree: rejectLocalOnly,
+        retryCreation: rejectLocalOnly,
+        continueWithoutWorktree: rejectLocalOnly,
+        dismissCreation: rejectLocalOnly,
+        listCreations: rejectLocalOnly,
+        onDidChangeCreations: Event.None,
+        onDidSettleCreation: Event.None,
+        listStartRefs: rejectLocalOnly,
+        isWorktreeAvailable: rejectLocalOnly,
+        supportsWorktreeCwd: rejectLocalOnly,
+      };
+      overrides.set(IManagedWorktreeService.channelName, disabledManagedWorktreeService);
+    }
+    if (services.getOptional(IManagedWorktreeInventoryService)) {
+      const disabledManagedWorktreeInventoryService: IManagedWorktreeInventoryService = {
+        listWorktrees: rejectLocalOnly,
+        measureWorktree: rejectLocalOnly,
+        removeWorktree: rejectLocalOnly,
+        pruneWorktrees: rejectLocalOnly,
+        onDidChangeWorktrees: Event.None,
+      };
+      overrides.set(
+        IManagedWorktreeInventoryService.channelName,
+        disabledManagedWorktreeInventoryService,
+      );
+    }
+  }
+  if (services.getOptional(IWebPushService)) {
+    // Web Push 管理只走同源鉴权 HTTP API，不允许 WebSocket RPC 触发内部推送或关闭服务。
+    overrides.set(IWebPushService.channelName, {});
+  }
+  let lease: StandaloneTerminalConnectionLease | undefined;
+  let legacyTerminalScope: ReturnType<typeof createTerminalScope> | undefined;
+  if (clientMode === "web-remote-replayable") {
+    const terminalService = services.getOptional(ITerminalService);
+    if (terminalService) {
+      if (standaloneTerminalOwner) {
+        lease = standaloneTerminalOwner.owners.bind(
+          standaloneTerminalOwner.request,
+          terminalService,
+          () => {
+            // 同页新连接已接管或显式结束该作用域，立即中止旧/半开 socket 释放 RPC 资源。
+            try {
+              ws.terminate();
+            } catch {
+              // ignore
+            }
+          },
+        );
+        overrides.set(ITerminalService.channelName, lease.service);
+      } else {
+        // 旧客户端或未带页面 owner 子协议的 /ws 连接按 attachment 生命周期隔离并随断线回收 PTY。
+        legacyTerminalScope = createTerminalScope(terminalService, (error) => {
+          log("failed to dispose attachment terminal scope", error);
+        });
+        overrides.set(ITerminalService.channelName, legacyTerminalScope.service);
+      }
+    }
+  }
   services.exposeOnChannelServer(server, overrides);
+  if (legacyTerminalScope && ws.readyState === ws.CLOSED) {
+    legacyTerminalScope.dispose();
+  }
+  let stopStandalonePing: (() => void) | undefined;
+  if (lease) {
+    let isAlive = true;
+    const onPong = () => {
+      isAlive = true;
+    };
+    const onMessage = () => {
+      isAlive = true;
+    };
+    ws.on("pong", onPong);
+    ws.on("message", onMessage);
+    const pingTimer = setInterval(() => {
+      if (ws.readyState !== ws.OPEN) return;
+      if (!isAlive) {
+        ws.terminate();
+        return;
+      }
+      isAlive = false;
+      try {
+        ws.ping();
+      } catch {
+        ws.terminate();
+      }
+    }, STANDALONE_TERMINAL_WS_PING_INTERVAL_MS);
+    pingTimer.unref?.();
+
+    let finalized = false;
+    const finalizeLease = (code?: number) => {
+      if (finalized) return;
+      finalized = true;
+      clearInterval(pingTimer);
+      ws.off("pong", onPong);
+      ws.off("message", onMessage);
+      lease.release({
+        explicitEnd: code === STANDALONE_TERMINAL_OWNER_CLOSE_CODE,
+      });
+    };
+    stopStandalonePing = () => {
+      clearInterval(pingTimer);
+      ws.off("pong", onPong);
+      ws.off("message", onMessage);
+    };
+
+    if (ws.readyState === ws.CLOSED) {
+      finalizeLease();
+    } else {
+      ws.once("close", (code) => {
+        finalizeLease(code);
+      });
+    }
+  }
   socket.onClose(() => {
+    stopStandalonePing?.();
+    legacyTerminalScope?.dispose();
     peer?.dispose();
     reverseClient?.dispose();
     void connectionScope?.dispose();
@@ -144,6 +329,7 @@ export interface HttpServerOptions {
   topicResourcePeers?: TopicResourcePeers;
   serverId?: string;
   virtualProjects?: boolean;
+  localHostMode?: boolean;
   migrationFailedPathCount?: number;
   workspaceIdentityMapper?: SourceServerWorkspaceIdentityMapper;
   name?: string;
@@ -196,6 +382,7 @@ function createServerInfo(options: HttpServerOptions): ServerRemoteInfo {
       desktopContinuous: true,
       websocketRpc: true,
       ...(options.virtualProjects ? { virtualProjects: true } : {}),
+      ...(options.localHostMode ? { managedWorktrees: true, standaloneTerminalOwners: true } : {}),
       processResourceTelemetry: true,
       remoteConversationTelemetry: true,
     },
@@ -205,6 +392,7 @@ function createServerInfo(options: HttpServerOptions): ServerRemoteInfo {
 const zcodeLiteTokenCookieName = "zcode_lite_token";
 
 const staticMimeTypes: Record<string, string> = {
+  ".bcmap": "application/octet-stream",
   ".css": "text/css; charset=utf-8",
   ".gif": "image/gif",
   ".html": "text/html; charset=utf-8",
@@ -214,14 +402,32 @@ const staticMimeTypes: Record<string, string> = {
   ".js": "text/javascript; charset=utf-8",
   ".json": "application/json; charset=utf-8",
   ".map": "application/json; charset=utf-8",
+  ".md": "text/markdown; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".mp3": "audio/mpeg",
+  ".otf": "font/otf",
   ".png": "image/png",
   ".svg": "image/svg+xml",
+  ".ttf": "font/ttf",
   ".txt": "text/plain; charset=utf-8",
   ".wasm": "application/wasm",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
   ".webp": "image/webp",
   ".woff": "font/woff",
   ".woff2": "font/woff2",
 };
+
+function isHttpsRequest(c: Context): boolean {
+  const forwardedProto = c.req.header("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
+  if (forwardedProto) {
+    return forwardedProto === "https";
+  }
+  try {
+    return new URL(c.req.url).protocol === "https:";
+  } catch {
+    return false;
+  }
+}
 
 function parseCookieHeader(header: string | undefined): Map<string, string> {
   const cookies = new Map<string, string>();
@@ -242,31 +448,179 @@ function parseCookieHeader(header: string | undefined): Map<string, string> {
   return cookies;
 }
 
+function hasValidBearerToken(c: Context, authToken?: string): boolean {
+  const authorization = c.req.header("authorization")?.trim();
+  if (!authorization?.startsWith("Bearer ")) {
+    return false;
+  }
+  const presented = authorization.slice("Bearer ".length).trim();
+  if (!presented) {
+    return false;
+  }
+  return authToken ? presented === authToken : true;
+}
+
+function isLoopbackRemoteAddress(address: string | undefined): boolean {
+  if (!address) return false;
+  const normalized = address.trim().toLowerCase();
+  return (
+    normalized === "::1" ||
+    normalized === "127.0.0.1" ||
+    normalized.startsWith("127.") ||
+    normalized === "::ffff:127.0.0.1" ||
+    normalized.startsWith("::ffff:127.")
+  );
+}
+
+function isLocalNonBrowserWakeRequest(
+  c: Context,
+  authToken?: string,
+): { ok: true } | { ok: false; status: 401 | 403; error: string } {
+  if (c.req.header("cookie") !== undefined) {
+    return { ok: false, status: 403, error: "Cookie authentication is not allowed" };
+  }
+  if (c.req.header("origin") !== undefined) {
+    return { ok: false, status: 403, error: "Browser origin header is not allowed" };
+  }
+  if (c.req.header("x-forwarded-for") !== undefined || c.req.header("forwarded") !== undefined) {
+    return { ok: false, status: 403, error: "Forwarded requests are not allowed" };
+  }
+  const remoteAddress = (
+    c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined
+  )?.incoming?.socket?.remoteAddress;
+  if (remoteAddress !== undefined && !isLoopbackRemoteAddress(remoteAddress)) {
+    return { ok: false, status: 403, error: "Loopback request required" };
+  }
+  if (authToken && !hasValidBearerToken(c, authToken)) {
+    return { ok: false, status: 401, error: "Unauthorized" };
+  }
+  return { ok: true };
+}
+
 function hasValidLiteToken(c: Context, token: string): boolean {
-  const authorization = c.req.header("authorization");
-  if (
-    authorization?.startsWith("Bearer ") &&
-    authorization.slice("Bearer ".length).trim() === token
-  ) {
+  if (hasValidBearerToken(c, token)) {
     return true;
   }
   const url = new URL(c.req.url);
   if (url.searchParams.get("token") === token) {
+    const secureSuffix = isHttpsRequest(c) ? "; Secure" : "";
     c.header(
       "Set-Cookie",
-      `${zcodeLiteTokenCookieName}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax`,
+      `${zcodeLiteTokenCookieName}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax${secureSuffix}`,
     );
     return true;
   }
   return parseCookieHeader(c.req.header("cookie")).get(zcodeLiteTokenCookieName) === token;
 }
 
+function normalizePathname(pathname: string): string {
+  return decodeURIComponent(pathname).replace(/\/+/g, "/");
+}
+
 function isTokenProtectedPath(pathname: string): boolean {
   return pathname === "/ws" || pathname.startsWith("/ws/") || pathname.startsWith("/api/");
 }
 
+const NON_FALLBACK_STATIC_PREFIXES = ["/assets/", "/pdfjs/", "/material-icons/"] as const;
+
 function isStaticFallbackAllowed(pathname: string): boolean {
-  return !isTokenProtectedPath(pathname);
+  let normalizedPathname: string;
+  try {
+    normalizedPathname = normalizePathname(pathname);
+  } catch {
+    return false;
+  }
+  for (const candidate of new Set([pathname, normalizedPathname])) {
+    if (candidate === WEB_PUSH_SERVICE_WORKER_PATH || candidate === WEB_PUSH_MANIFEST_PATH) {
+      return false;
+    }
+    if (
+      NON_FALLBACK_STATIC_PREFIXES.some(
+        (prefix) => candidate === prefix.slice(0, -1) || candidate.startsWith(prefix),
+      )
+    ) {
+      return false;
+    }
+    if (isTokenProtectedPath(candidate)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isNoCacheStaticAsset(filePath: string): boolean {
+  const fileName = basename(filePath);
+  return (
+    fileName === "index.html" ||
+    fileName === basename(WEB_PUSH_SERVICE_WORKER_PATH) ||
+    fileName === basename(WEB_PUSH_MANIFEST_PATH)
+  );
+}
+
+function isSameOriginRequest(
+  c: Context,
+  options?: {
+    authToken?: string;
+    requireOriginWhenCookiePresent?: boolean;
+  },
+): boolean {
+  const originHeader = c.req.header("origin")?.trim();
+  if (!originHeader) {
+    const hasCookie = c.req.header("cookie") !== undefined;
+    if (hasCookie && options?.requireOriginWhenCookiePresent !== false) {
+      return false;
+    }
+    if (options?.authToken) {
+      return hasValidBearerToken(c, options.authToken);
+    }
+    return true;
+  }
+  let originUrl: URL;
+  try {
+    originUrl = new URL(originHeader);
+  } catch {
+    return false;
+  }
+  if (
+    (originUrl.protocol !== "http:" && originUrl.protocol !== "https:") ||
+    originUrl.username ||
+    originUrl.password
+  ) {
+    return false;
+  }
+  const reqUrl = new URL(c.req.url);
+  const forwardedProto = c.req.header("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
+  let effectiveProtocol: "http:" | "https:";
+  if (forwardedProto) {
+    if (forwardedProto !== "http" && forwardedProto !== "https") {
+      return false;
+    }
+    effectiveProtocol = `${forwardedProto}:`;
+  } else if (reqUrl.protocol === "http:" || reqUrl.protocol === "https:") {
+    effectiveProtocol = reqUrl.protocol;
+  } else {
+    return false;
+  }
+  if (originUrl.protocol !== effectiveProtocol) {
+    return false;
+  }
+  const rawHost = c.req.header("host")?.trim() || reqUrl.host;
+  if (!rawHost || /[\s/@?#]/.test(rawHost)) {
+    return false;
+  }
+  let hostUrl: URL;
+  try {
+    hostUrl = new URL(`${effectiveProtocol}//${rawHost}`);
+  } catch {
+    return false;
+  }
+  if (hostUrl.username || hostUrl.password) {
+    return false;
+  }
+  return (
+    originUrl.hostname.toLowerCase() === hostUrl.hostname.toLowerCase() &&
+    originUrl.port === hostUrl.port
+  );
 }
 
 // 盘符路径（"Z:/x"、"Z:\x"、"Z:x"）在 Windows 的 path.resolve 下会被当作绝对/盘符相对
@@ -297,7 +651,12 @@ async function resolveStaticFile(
 ): Promise<string | null> {
   const root = resolve(staticRoot);
   const normalizedPathname = pathname === "/" ? "/index.html" : pathname;
-  const relativePath = decodeURIComponent(normalizedPathname).replace(/^\/+/, "");
+  let relativePath: string;
+  try {
+    relativePath = decodeURIComponent(normalizedPathname).replace(/^\/+/, "");
+  } catch {
+    return null;
+  }
   // 盘符路径必须在 resolve 之前拦截（含 %3A 解码后的形式），否则 Windows 上会解析到
   // 静态根所在盘之外的路径；直接 404，也不进入 SPA fallback。
   if (isPathDriveQualified(relativePath)) {
@@ -349,13 +708,29 @@ export function createHttpServer(
   const app = new Hono();
   const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
   const hostCapabilities = createHostCapabilityStore();
+  const standaloneTerminalOwners = createStandaloneTerminalOwners({
+    onCleanupError: (error) => {
+      log("failed to dispose standalone terminal owner", error);
+    },
+  });
 
   const authToken = options.authToken?.trim();
   if (authToken) {
     app.use("*", async (c, next) => {
       const pathname = new URL(c.req.url).pathname;
+      let normalizedPathname: string;
+      try {
+        normalizedPathname = normalizePathname(pathname);
+      } catch (error) {
+        if (error instanceof URIError) {
+          return c.json({ error: "Invalid request path" }, 400);
+        }
+        throw error;
+      }
+      const protectedPath =
+        isTokenProtectedPath(pathname) || isTokenProtectedPath(normalizedPathname);
       const validToken = hasValidLiteToken(c, authToken);
-      if (!isTokenProtectedPath(pathname) || validToken) {
+      if (!protectedPath || validToken) {
         await next();
         return;
       }
@@ -364,23 +739,78 @@ export function createHttpServer(
   }
 
   app.get("/api/server-info", (c) => c.json(createServerInfo(options)));
-  app.post("/api/rpc-host-capability", (c) => c.json(hostCapabilities.issue()));
+  app.post("/api/rpc-host-capability", (c) => {
+    if (authToken && !hasValidLiteToken(c, authToken)) {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+    return c.json(hostCapabilities.issue());
+  });
 
-  // 普通 `/ws` 永远是 terminal-client；浏览器/任意客户端设置旧 mode header
-  // 都不能再把自己提升为 trusted host。
+  // 普通 `/ws` 永远是 terminal-client；无论是否携带 standalone terminal 子协议，
+  // 都在最开头统一执行同源校验堵住 CSWSH。
+  app.use("/ws", async (c, next) => {
+    if (!isSameOriginRequest(c, { authToken, requireOriginWhenCookiePresent: true })) {
+      return c.json({ error: "Forbidden cross-origin WebSocket request" }, 403);
+    }
+    const subprotocol = parseStandaloneTerminalOwnerSubprotocol(
+      c.req.header("sec-websocket-protocol"),
+    );
+    if (subprotocol.kind === "none") {
+      await next();
+      return;
+    }
+    if (subprotocol.kind === "invalid") {
+      return c.json({ error: "Invalid WebSocket subprotocol" }, 400);
+    }
+    if (!options.localHostMode) {
+      return c.json({ error: "Standalone terminal owners are disabled" }, 403);
+    }
+    await next();
+  });
   app.get(
     "/ws",
-    upgradeWebSocket(() => ({
-      onOpen(_event, ws) {
-        setupChannelServer(
-          ws.raw as WebSocket,
-          services,
-          "web-remote-replayable",
-          options.workspaceIdentityMapper,
-        );
-      },
-    })),
+    upgradeWebSocket((c) => {
+      const subprotocol = parseStandaloneTerminalOwnerSubprotocol(
+        c.req.header("sec-websocket-protocol"),
+      );
+      const standaloneTerminalOwnerRequest =
+        subprotocol.kind === "fresh" || subprotocol.kind === "resume" ? subprotocol : undefined;
+      return {
+        onOpen(_event, ws) {
+          setupChannelServer(
+            ws.raw as WebSocket,
+            services,
+            "web-remote-replayable",
+            options.workspaceIdentityMapper,
+            undefined,
+            Boolean(options.localHostMode),
+            standaloneTerminalOwnerRequest
+              ? {
+                  owners: standaloneTerminalOwners,
+                  request: standaloneTerminalOwnerRequest,
+                }
+              : undefined,
+          );
+        },
+      };
+    }),
   );
+
+  app.post(STANDALONE_TERMINAL_OWNER_CLOSE_API_PATH, async (c) => {
+    if (!options.localHostMode) {
+      return c.json({ error: "Standalone terminal owners are disabled" }, 403);
+    }
+    if (!isSameOriginRequest(c, { authToken, requireOriginWhenCookiePresent: true })) {
+      return c.json({ error: "Forbidden cross-origin request" }, 403);
+    }
+    const rawBody = (await c.req.json().catch(() => null)) as { resumeToken?: unknown } | null;
+    const resumeToken = typeof rawBody?.resumeToken === "string" ? rawBody.resumeToken.trim() : "";
+    if (!STANDALONE_TERMINAL_TOKEN_PATTERN.test(resumeToken)) {
+      return c.json({ error: "Invalid terminal owner resume token" }, 400);
+    }
+    standaloneTerminalOwners.disposeByToken(resumeToken);
+    return c.json({ ok: true }, 200);
+  });
 
   const upgradeTrustedHostWebSocket = upgradeWebSocket(() => ({
     onOpen(_event, ws) {
@@ -390,6 +820,7 @@ export function createHttpServer(
         "desktop-continuous",
         options.workspaceIdentityMapper,
         options.topicResourcePeers,
+        Boolean(options.localHostMode),
       );
     },
   }));
@@ -449,6 +880,90 @@ export function createHttpServer(
   app.post("/api/bots/:provider", handleBotCallback);
   app.post("/api/bots/:provider/:botId", handleBotCallback);
 
+  app.get(WEB_PUSH_API_CONFIG_PATH, async (c) => {
+    const webPushService = services.getOptional(IWebPushService);
+    if (!webPushService) {
+      return c.json({ enabled: false, vapidPublicKey: null }, 200);
+    }
+    return c.json(await webPushService.getConfig(), 200);
+  });
+
+  app.post(WEB_PUSH_API_SUBSCRIPTIONS_PATH, async (c) => {
+    if (!isSameOriginRequest(c, { authToken, requireOriginWhenCookiePresent: true })) {
+      return c.json({ error: "Forbidden cross-origin request" }, 403);
+    }
+    const webPushService = services.getOptional(IWebPushService);
+    if (!webPushService) {
+      return c.json({ error: "Web push service is not available." }, 503);
+    }
+    const rawBody = await c.req.json().catch(() => null);
+    const parsed = webPushSubscribeRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json(
+        { error: "Invalid push subscription request", issues: parsed.error.flatten() },
+        400,
+      );
+    }
+    try {
+      const result = await webPushService.upsertSubscription(parsed.data);
+      return c.json(result, 200);
+    } catch (error) {
+      if (error instanceof WebPushValidationError) {
+        return c.json({ error: error.message }, 400);
+      }
+      throw error;
+    }
+  });
+
+  app.post(WEB_PUSH_API_UNSUBSCRIBE_PATH, async (c) => {
+    if (!isSameOriginRequest(c, { authToken, requireOriginWhenCookiePresent: true })) {
+      return c.json({ error: "Forbidden cross-origin request" }, 403);
+    }
+    const webPushService = services.getOptional(IWebPushService);
+    if (!webPushService) {
+      return c.json({ error: "Web push service is not available." }, 503);
+    }
+    const rawBody = await c.req.json().catch(() => null);
+    const parsed = webPushUnsubscribeRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json(
+        { error: "Invalid push unsubscribe request", issues: parsed.error.flatten() },
+        400,
+      );
+    }
+    return c.json(await webPushService.removeSubscription(parsed.data.endpoint), 200);
+  });
+
+  app.post("/api/standalone-session-wake", async (c) => {
+    const authCheck = isLocalNonBrowserWakeRequest(c, authToken);
+    if (!authCheck.ok) {
+      return c.json({ error: authCheck.error }, authCheck.status);
+    }
+    const rawBody = (await c.req.json().catch(() => null)) as {
+      taskId?: unknown;
+      workspacePath?: unknown;
+      content?: unknown;
+    } | null;
+    const taskId = typeof rawBody?.taskId === "string" ? rawBody.taskId.trim() : "";
+    const workspacePath =
+      typeof rawBody?.workspacePath === "string" ? rawBody.workspacePath.trim() : "";
+    const content = typeof rawBody?.content === "string" ? rawBody.content : "";
+    if (!taskId || !workspacePath || !content.trim()) {
+      return c.json({ error: "Invalid wake request" }, 400);
+    }
+    const taskService = services.getOptional(IZCodeTaskService);
+    if (!taskService) {
+      return c.json({ error: "Task service is not available." }, 503);
+    }
+    await taskService.resumeTask({ taskId, workspacePath });
+    await taskService.sendPrompt({
+      taskId,
+      traceId: generateTraceId(taskId),
+      content,
+    });
+    return c.json({ ok: true }, 200);
+  });
+
   // Bug 原因：旧 `/api/connect-remote` + `/ws/remote/:id` 会在 Server 内另起临时 stdio
   // runtime，绕过 R3 的 Window Host → Source Server attachment 主链；两个入口必须一起不可达。
 
@@ -461,7 +976,7 @@ export function createHttpServer(
         return c.notFound();
       }
       return c.body(await readFile(filePath), 200, {
-        "Cache-Control": filePath.endsWith("index.html")
+        "Cache-Control": isNoCacheStaticAsset(filePath)
           ? "no-cache"
           : "public, max-age=31536000, immutable",
         "Content-Type": staticContentType(filePath),
@@ -477,6 +992,9 @@ export function createHttpServer(
   });
 
   injectWebSocket(server);
+  server.on("close", () => {
+    standaloneTerminalOwners.disposeAll();
+  });
 
   return server;
 }

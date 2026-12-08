@@ -102,6 +102,11 @@ export interface ZCodeAgentProcessManagerOptions {
    */
   spawnFallbackCwd?: string;
   /**
+   * 共享无项目任务进程（SHARED_TASK_RUNTIME_KEY）启动时的工作目录覆盖。
+   * 独立 Web 本地模式下指向 `<defaultWorkspaceRoot>/.zcode/conversations`，替代配置根。
+   */
+  sharedTaskRuntimeWorkspacePath?: string;
+  /**
    * 每次 spawn agent 子进程前解析的额外环境变量（在 process.env 之后、workspace 变量之前合入）。
    * 用于把设置页的代理等配置注入子进程；按 spawn 时读取，天然「下次启动生效」。
    *
@@ -580,6 +585,7 @@ export class ZCodeAgentProcessManager {
   private readonly resolveSpawnEnv: ZCodeAgentProcessManagerOptions["resolveSpawnEnv"];
   private readonly waitForSpawnAdmission: ZCodeAgentProcessManagerOptions["waitForSpawnAdmission"];
   private readonly spawnFallbackCwd: string | undefined;
+  private readonly sharedTaskRuntimeWorkspacePath: string | undefined;
   private readonly lane: string | undefined;
   private readonly idleTimeoutMs: number | undefined;
   private readonly runtimeRestartedEmitter = new Emitter<ZCodeAgentRuntimeRestartedEvent>();
@@ -604,6 +610,8 @@ export class ZCodeAgentProcessManager {
     this.resolveSpawnEnv = options?.resolveSpawnEnv;
     this.waitForSpawnAdmission = options?.waitForSpawnAdmission;
     this.spawnFallbackCwd = options?.spawnFallbackCwd;
+    this.sharedTaskRuntimeWorkspacePath =
+      options?.sharedTaskRuntimeWorkspacePath?.trim() || undefined;
     this.lane = options?.lane?.trim() || undefined;
     this.idleTimeoutMs =
       options?.idleTimeoutMs && options.idleTimeoutMs > 0 ? options.idleTimeoutMs : undefined;
@@ -1069,8 +1077,16 @@ export class ZCodeAgentProcessManager {
       this.startAdmissionAbortControllersByWorkspaceKey.set(workspaceKey, controllers);
     }
     controllers.add(admissionAbortController);
+    let startWorkspace = params;
+    if (workspaceKey === SHARED_TASK_RUNTIME_KEY) {
+      const sharedPath = this.sharedTaskRuntimeWorkspacePath ?? getZCodeDataRootDir();
+      if (this.sharedTaskRuntimeWorkspacePath) {
+        mkdirSync(sharedPath, { recursive: true });
+      }
+      startWorkspace = { workspacePath: sharedPath };
+    }
     const startPromise = this.startClient(
-      workspaceKey === SHARED_TASK_RUNTIME_KEY ? { workspacePath: getZCodeDataRootDir() } : params,
+      startWorkspace,
       workspaceKey,
       startGeneration,
       admissionAbortController.signal,

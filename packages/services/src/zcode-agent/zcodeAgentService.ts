@@ -3,8 +3,10 @@ import {
   v4SessionDeletionPreviewSchema,
   v4SessionDeletionPreviewBatchResultSchema,
   v4SessionDeletionResultSchema,
+  type SessionSummary,
   type V4SessionDeletionPreviewBatchItem,
 } from "@zcode/shared/zcode-protocol-v4";
+import type { IWebPushService } from "#src/web-push/contract.js";
 import { sessionLifecycleSnapshotSchema, type SessionLifecycleSnapshot } from "@zcode/shared";
 import { credentialCipherRequestSchema } from "@zcode/shared";
 import {
@@ -28,7 +30,7 @@ import {
   type RemoteConversationTelemetryEvent,
 } from "@zcode/shared/conversation-telemetry";
 import { resolveWorkspaceTelemetryDetail, type RendererTelemetryEventPayload } from "@zcode/shared";
-import { isAuxiliarySessionKind } from "@zcode/shared";
+import { isAuxiliarySessionKind, type ServiceAuthorityMode } from "@zcode/shared";
 import { createAppControlReverseRpc } from "#src/app-control/index.js";
 import type { AppControlService } from "#src/app-control/contract.js";
 import { SessionControlError } from "@zcode/session-control/contracts";
@@ -448,6 +450,7 @@ import {
 } from "./zcodeProtocolClient.js";
 import { getDataBaseDir } from "../paths.js";
 import {
+  closeTaskBrowserSessionsBestEffort,
   collectBrowserAmbientContext,
   type BrowserAmbientContextExecutor,
 } from "./zcodeAgentBrowserAmbientContext.js";
@@ -1155,6 +1158,8 @@ interface CreateZCodeAgentServiceBaseOptions extends Omit<
   mcpStatusIdleTimeoutMs?: number;
   /** Desktop Host 注入：Agent 插件推荐事实在此单点转成插件业务埋点。 */
   reportPluginTelemetryEvent?: (event: RendererTelemetryEventPayload) => void;
+  /** 仅供插件/控制面进程使用（standalone-server 默认 5 分钟空闲回收），不能把空闲回收传给 chat。 */
+  pluginManagementIdleTimeoutMs?: number;
   accountProviderConfigSource?: ProviderSource<AccountProviderConfigSnapshot>;
   /** Desktop Host 请求 Main 登记 Agent 已授权的精确本地视频路径。 */
   authorizeLocalMediaPreviewPath?: (path: string) => Promise<string>;
@@ -1165,10 +1170,10 @@ interface CreateZCodeAgentServiceBaseOptions extends Omit<
     workspaceIdentity?: string;
   }) => Promise<SubagentRuntimeConfig>;
   /**
-   * Agent 回复语言（同步、只读内存，null 为未设置），应答 CLI 的 session/readReplyLanguage。
-   * 只有 Desktop Host 注入（值由 Main 持有并推送）；未注入的 Host（远端、Web）回答 null。
+   * Agent 回复语言（null 为未设置），应答 CLI 的 session/readReplyLanguage。
+   * Desktop Host 同步读取 Main 推送的内存值；独立 Web 首读完成前等待单次读取、之后同步读内存；未注入的 Host 回答 null。
    */
-  resolveReplyLanguage?: () => string | null;
+  resolveReplyLanguage?: () => string | null | Promise<string | null>;
   sessionRuntimePreferencesAuthority?: "local" | "external";
   prepareProjectExecution?: (
     projectId: string,
@@ -1202,6 +1207,10 @@ interface CreateZCodeAgentServiceBaseOptions extends Omit<
     automation: ZCodeAutomation;
     run: ZCodeAutomationRun;
   }) => Promise<void>;
+  /** 校验当前 manual dispatcher 是否仍可接纳新请求（未关闭）。 */
+  canDispatchAutomationManualRun?: () => boolean;
+  /** 定时任务定义变更后唤醒进程内调度器。 */
+  onAutomationChanged?: (automationId?: string) => void;
   /**
    * Off-Peak 会话内创建。config 同时承担曝光门（enabled && Selection View 非空 →
    * session create/resume 下发 offPeakToolEnabled）与缺省解析（model=白名单末位 /
@@ -1230,6 +1239,7 @@ interface CreateZCodeAgentServiceBaseOptions extends Omit<
    * （WebContentsView+CDP）。desktop host 装配时注入；缺省（纯 CLI/远控无 main）则
    * browser 命令返回 backend_unavailable，不影响其它功能。
    */
+  serviceAuthorityMode?: ServiceAuthorityMode;
   browserControlExecutor?: BrowserAmbientContextExecutor;
   /** App 工具只在受信 Host 装配；handler 不接受模型自报权限。 */
   resolveAppControlService?: () => AppControlService | undefined;
@@ -1290,6 +1300,18 @@ interface CreateZCodeAgentServiceBaseOptions extends Omit<
     workspace: CuaOperationWorkspaceTarget,
     event: Exclude<PipSessionEvent, { kind: "focus-changed" }>,
   ) => void;
+  /** 仅独立 HTTP Host 注入标准 Web Push 通知端口；桌面端缺省为 undefined。 */
+  webPushService?: Pick<
+    IWebPushService,
+    "notifySessionEvent" | "cancelPendingInteractionNotification"
+  >;
+  /** 只读会话摘要缓存查询（由 task-index syncer 提供，不触发 CLI 启动）。 */
+  resolveSessionSummary?: (
+    workspace: ZCodeAgentWorkspaceTarget,
+    sessionId: string,
+  ) => Pick<SessionSummary, "title" | "pendingInteraction"> | undefined;
+  /** 交互通知投递前短暂确认未瞬间收口/自动批准的延迟（毫秒，默认 200）。 */
+  webPushInteractionCheckDelayMs?: number;
 }
 
 function toProtocolAutomation(automation: ZCodeAutomation) {
@@ -1444,9 +1466,14 @@ export function createZCodeAgentService(
   const pluginProcessManager = new ZCodeAgentProcessManager({
     commandResolver: options?.commandResolver,
     presentationSurface: options?.presentationSurface,
+    processLifecycleReporter: options?.processLifecycleReporter,
     requestTimeoutMs: options?.requestTimeoutMs,
     resolveSpawnEnv: options?.resolveSpawnEnv,
     waitForSpawnAdmission: options?.waitForSpawnAdmission,
+    lane: "plugin-management",
+    ...(options?.pluginManagementIdleTimeoutMs
+      ? { idleTimeoutMs: options.pluginManagementIdleTimeoutMs }
+      : {}),
   });
   // 合并时误删了独立进程：mcp/list 的慢握手会堵住串行 stdio 队列，连带卡住插件卸载。
   // 恢复专用控制面进程及空闲回收；共享 workspace 路径，不共享请求队列或 watchdog。
@@ -1689,6 +1716,36 @@ export function createZCodeAgentService(
   const clientDisposables = new WeakMap<ZCodeProtocolClient, IDisposable[]>();
   const pendingPermissions = new Map<string, PendingPermissionRequest>();
   const pendingUserInputs = new Map<string, PendingPermissionRequest>();
+  const DEFAULT_WEB_PUSH_INTERACTION_CHECK_DELAY_MS = 200;
+  const MAX_CACHED_WEB_PUSH_INTERACTIONS = 512;
+  const pendingInteractionPushes = new Map<
+    string,
+    {
+      interactionId: string;
+      sessionId: string;
+      workspaceKey: string;
+      client: ZCodeProtocolClient;
+    }
+  >();
+  const activeWebPushInteractions = new Map<
+    string,
+    {
+      interactionId: string;
+      sessionId: string;
+      workspaceKey: string;
+      client: ZCodeProtocolClient;
+    }
+  >();
+  const interactionDetailsById = new Map<
+    string,
+    {
+      detail: string;
+      sessionId: string;
+      workspaceKey: string;
+      client: ZCodeProtocolClient;
+    }
+  >();
+  const pendingInteractionPushTimers = new Map<string, ReturnType<typeof setTimeout>>();
   // 内存诊断计数器：只读各 per-session 镜像表的 size。
   const memoryDiagnostics = registerMemoryDiagnosticsProvider("agent", () => ({
     sessionEmitters: sessionEmitters.size,
@@ -1743,6 +1800,240 @@ export function createZCodeAgentService(
   const sessionRuntimePreferencesAuthority = options?.sessionRuntimePreferencesAuthority ?? "local";
   const resolveSessionRuntimePreferences = options?.resolveSessionRuntimePreferences;
 
+  async function resolveSessionTitleForWebPush(
+    workspace: ZCodeAgentWorkspaceTarget,
+    sessionId: string,
+  ): Promise<string | undefined> {
+    const cachedTitle = options?.resolveSessionSummary?.(workspace, sessionId)?.title?.trim();
+    if (cachedTitle) return cachedTitle;
+    try {
+      const meta = await automationTaskIndexRepo.getTaskMeta({
+        workspacePath: workspace.workspacePath,
+        workspaceIdentity: workspace.workspaceIdentity,
+        taskId: sessionId,
+      });
+      const metaTitle = meta?.title?.trim();
+      return metaTitle || undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function rememberInteractionDetail(params: {
+    interactionId: string;
+    detail?: string;
+    sessionId: string;
+    workspaceKey: string;
+    client: ZCodeProtocolClient;
+  }): void {
+    const cleanDetail = params.detail?.trim();
+    if (!cleanDetail) return;
+    if (interactionDetailsById.has(params.interactionId)) {
+      interactionDetailsById.delete(params.interactionId);
+    }
+    interactionDetailsById.set(params.interactionId, {
+      detail: cleanDetail,
+      sessionId: params.sessionId,
+      workspaceKey: params.workspaceKey,
+      client: params.client,
+    });
+    while (interactionDetailsById.size > MAX_CACHED_WEB_PUSH_INTERACTIONS) {
+      const oldest = interactionDetailsById.keys().next().value;
+      if (oldest === undefined) break;
+      interactionDetailsById.delete(oldest);
+    }
+  }
+
+  function rememberActiveWebPushInteraction(
+    key: string,
+    entry: {
+      interactionId: string;
+      sessionId: string;
+      workspaceKey: string;
+      client: ZCodeProtocolClient;
+    },
+  ): void {
+    if (activeWebPushInteractions.has(key)) {
+      activeWebPushInteractions.delete(key);
+    }
+    activeWebPushInteractions.set(key, entry);
+    while (activeWebPushInteractions.size > MAX_CACHED_WEB_PUSH_INTERACTIONS) {
+      const oldest = activeWebPushInteractions.keys().next().value;
+      if (oldest === undefined) break;
+      activeWebPushInteractions.delete(oldest);
+    }
+  }
+
+  function scheduleWebPushInteractionOpen(params: {
+    kind: "approval" | "question" | "plan";
+    key: string;
+    pendingMap: Map<string, PendingPermissionRequest>;
+    workspace: ZCodeAgentWorkspaceTarget;
+    sessionId: string;
+    interactionId: string;
+    detail?: string;
+    client: ZCodeProtocolClient;
+  }): void {
+    const workspaceKey = resolveWorkspaceKey(params.workspace);
+    rememberInteractionDetail({
+      interactionId: params.interactionId,
+      detail: params.detail,
+      sessionId: params.sessionId,
+      workspaceKey,
+      client: params.client,
+    });
+    const webPush = options?.webPushService;
+    if (!webPush) return;
+    const prevTimer = pendingInteractionPushTimers.get(params.key);
+    if (prevTimer) {
+      clearTimeout(prevTimer);
+      pendingInteractionPushTimers.delete(params.key);
+    }
+    const entry = {
+      interactionId: params.interactionId,
+      sessionId: params.sessionId,
+      workspaceKey,
+      client: params.client,
+    };
+    pendingInteractionPushes.set(params.key, entry);
+    rememberActiveWebPushInteraction(params.key, entry);
+    const delayMs = Math.max(
+      0,
+      options?.webPushInteractionCheckDelayMs ?? DEFAULT_WEB_PUSH_INTERACTION_CHECK_DELAY_MS,
+    );
+    const canDeliverInteractionPush = (): boolean => {
+      if (pendingInteractionPushes.get(params.key) !== entry) return false;
+      if (!params.pendingMap.has(params.key)) return false;
+      if (options?.resolveSessionSummary) {
+        const summary = options.resolveSessionSummary(params.workspace, params.sessionId);
+        if (
+          summary?.pendingInteraction?.interactionId !== params.interactionId ||
+          (summary.pendingInteraction.autoResolution &&
+            summary.pendingInteraction.autoResolution.state !== "snoozed")
+        ) {
+          return false;
+        }
+      }
+      return true;
+    };
+    const runCheck = () => {
+      pendingInteractionPushTimers.delete(params.key);
+      void (async () => {
+        if (!canDeliverInteractionPush()) {
+          pendingInteractionPushes.delete(params.key);
+          return;
+        }
+        const sessionTitle = await resolveSessionTitleForWebPush(
+          params.workspace,
+          params.sessionId,
+        );
+        if (!canDeliverInteractionPush()) {
+          pendingInteractionPushes.delete(params.key);
+          return;
+        }
+        pendingInteractionPushes.delete(params.key);
+        webPush.notifySessionEvent({
+          kind: params.kind,
+          eventId: `interaction:${params.interactionId}:open`,
+          sessionId: params.sessionId,
+          ...(sessionTitle ? { sessionTitle } : {}),
+          ...(params.detail ? { detail: params.detail } : {}),
+          interactionId: params.interactionId,
+          workspacePath: params.workspace.workspacePath,
+          ...(params.workspace.workspaceIdentity
+            ? { workspaceIdentity: params.workspace.workspaceIdentity }
+            : {}),
+        });
+      })().catch(() => undefined);
+    };
+    const timer = setTimeout(runCheck, delayMs);
+    timer.unref?.();
+    pendingInteractionPushTimers.set(params.key, timer);
+  }
+
+  function cancelWebPushInteraction(params: {
+    workspace?: ZCodeAgentWorkspaceTarget;
+    sessionId?: string | null;
+    interactionId?: string;
+  }): void {
+    if (!params.interactionId) return;
+    interactionDetailsById.delete(params.interactionId);
+    const webPush = options?.webPushService;
+
+    if (params.workspace && params.sessionId) {
+      const target = {
+        ...params.workspace,
+        sessionId: params.sessionId,
+        requestId: params.interactionId,
+      };
+      pendingPermissions.delete(permissionRequestKey(target));
+      pendingUserInputs.delete(userInputRequestKey(target));
+    }
+
+    for (const [key, entry] of pendingInteractionPushes) {
+      const matchesId = entry.interactionId === params.interactionId;
+      const matchesSession = !params.sessionId || entry.sessionId === params.sessionId;
+      if (!matchesId || !matchesSession) continue;
+      const timer = pendingInteractionPushTimers.get(key);
+      if (timer) {
+        clearTimeout(timer);
+        pendingInteractionPushTimers.delete(key);
+      }
+      pendingInteractionPushes.delete(key);
+      pendingPermissions.delete(key);
+      pendingUserInputs.delete(key);
+    }
+
+    for (const [key, entry] of activeWebPushInteractions) {
+      const matchesId = entry.interactionId === params.interactionId;
+      const matchesSession = !params.sessionId || entry.sessionId === params.sessionId;
+      if (!matchesId || !matchesSession) continue;
+      activeWebPushInteractions.delete(key);
+      pendingPermissions.delete(key);
+      pendingUserInputs.delete(key);
+    }
+
+    webPush?.cancelPendingInteractionNotification(params.interactionId);
+  }
+
+  function cancelWebPushSessionInteractions(
+    workspace: ZCodeAgentWorkspaceTarget,
+    sessionId: string,
+  ): void {
+    const webPush = options?.webPushService;
+    const workspaceKey = resolveWorkspaceKey(workspace);
+    for (const [interactionId, detailEntry] of interactionDetailsById) {
+      if (detailEntry.workspaceKey === workspaceKey && detailEntry.sessionId === sessionId) {
+        interactionDetailsById.delete(interactionId);
+      }
+    }
+    const cancelledIds = new Set<string>();
+    for (const [key, entry] of pendingInteractionPushes) {
+      if (entry.workspaceKey !== workspaceKey || entry.sessionId !== sessionId) continue;
+      const timer = pendingInteractionPushTimers.get(key);
+      if (timer) {
+        clearTimeout(timer);
+        pendingInteractionPushTimers.delete(key);
+      }
+      pendingInteractionPushes.delete(key);
+      pendingPermissions.delete(key);
+      pendingUserInputs.delete(key);
+      cancelledIds.add(entry.interactionId);
+    }
+    for (const [key, entry] of activeWebPushInteractions) {
+      if (entry.workspaceKey !== workspaceKey || entry.sessionId !== sessionId) continue;
+      activeWebPushInteractions.delete(key);
+      pendingPermissions.delete(key);
+      pendingUserInputs.delete(key);
+      cancelledIds.add(entry.interactionId);
+    }
+    if (webPush) {
+      for (const interactionId of cancelledIds) {
+        webPush.cancelPendingInteractionNotification(interactionId);
+      }
+    }
+  }
+
   function invalidateWorkspaceClient(workspaceKey: string, client: ZCodeProtocolClient): void {
     for (const [key, pending] of pendingPermissions) {
       if (pending.client === client) {
@@ -1752,6 +2043,34 @@ export function createZCodeAgentService(
     for (const [key, pending] of pendingUserInputs) {
       if (pending.client === client) {
         pendingUserInputs.delete(key);
+      }
+    }
+    for (const [interactionId, detailEntry] of interactionDetailsById) {
+      if (detailEntry.client === client) {
+        interactionDetailsById.delete(interactionId);
+      }
+    }
+    const cancelledIds = new Set<string>();
+    for (const [key, entry] of pendingInteractionPushes) {
+      if (entry.client === client) {
+        const timer = pendingInteractionPushTimers.get(key);
+        if (timer) {
+          clearTimeout(timer);
+          pendingInteractionPushTimers.delete(key);
+        }
+        pendingInteractionPushes.delete(key);
+        cancelledIds.add(entry.interactionId);
+      }
+    }
+    for (const [key, entry] of activeWebPushInteractions) {
+      if (entry.client === client) {
+        activeWebPushInteractions.delete(key);
+        cancelledIds.add(entry.interactionId);
+      }
+    }
+    if (options?.webPushService) {
+      for (const interactionId of cancelledIds) {
+        options.webPushService.cancelPendingInteractionNotification(interactionId);
       }
     }
     for (const [key, pending] of pendingProviderRuntimeHeaders) {
@@ -2519,6 +2838,26 @@ export function createZCodeAgentService(
     if (!shouldDeliverLiveSessionEvent(workspace, normalizedEvent)) {
       return;
     }
+    if (options?.webPushService) {
+      if (
+        normalizedEvent.type === "permission.resolved" ||
+        normalizedEvent.type === "userInput.resolved"
+      ) {
+        const requestId = (normalizedEvent.payload as { requestId?: string }).requestId;
+        if (requestId) {
+          cancelWebPushInteraction({
+            workspace,
+            sessionId: normalizedEvent.sessionId,
+            interactionId: requestId,
+          });
+        }
+      } else if (
+        normalizedEvent.type === "turn.completed" ||
+        normalizedEvent.type === "turn.failed"
+      ) {
+        cancelWebPushSessionInteractions(workspace, normalizedEvent.sessionId);
+      }
+    }
     emitSessionEvent(workspace, normalizedEvent.sessionId, {
       type: "session.event",
       event: normalizedEvent,
@@ -3011,9 +3350,18 @@ export function createZCodeAgentService(
               .catch(() => {});
             return;
           }
-          // 注入的值已在 Host 收消息时按 replyLanguageSchema 校验，这里不再重复。
-          void client
-            .respond(request.id, { language: options?.resolveReplyLanguage?.() ?? null })
+          // 注入的值已在 Host 收消息或落盘时按 replyLanguageSchema 校验；读取失败返回错误让 CLI 按"未知"跳过，不误发清除公告。
+          void Promise.resolve()
+            .then(() => options?.resolveReplyLanguage?.() ?? null)
+            .then(
+              (language) => client.respond(request.id, { language }),
+              (error: unknown) =>
+                client.respondError(request.id, {
+                  code: -32603,
+                  message:
+                    error instanceof Error ? error.message : "Failed to resolve reply language",
+                }),
+            )
             .catch(() => {});
           return;
         }
@@ -3249,6 +3597,25 @@ export function createZCodeAgentService(
             protocolRequestId: request.id,
           });
           if (!wasPending) {
+            if (parsed.data.toolName !== "workspaceHookReview") {
+              const kind =
+                parsed.data.toolName === "ExitPlanMode"
+                  ? "plan"
+                  : parsed.data.toolName === "AskUserQuestion"
+                    ? "question"
+                    : "approval";
+              const detail = parsed.data.reason?.trim() || parsed.data.toolName;
+              scheduleWebPushInteractionOpen({
+                kind,
+                key,
+                pendingMap: pendingPermissions,
+                workspace,
+                sessionId: parsed.data.sessionId,
+                interactionId: parsed.data.requestId,
+                detail,
+                client,
+              });
+            }
             emitSessionEvent(workspace, parsed.data.sessionId, {
               type: "permission.request",
               request: parsed.data,
@@ -3275,6 +3642,29 @@ export function createZCodeAgentService(
           const wasPending = pendingUserInputs.has(key);
           pendingUserInputs.set(key, { client, protocolRequestId: request.id });
           if (!wasPending) {
+            if (parsed.data.toolName !== "workspaceHookReview") {
+              const schemaRecord =
+                typeof parsed.data.schema === "object" && parsed.data.schema !== null
+                  ? (parsed.data.schema as Record<string, unknown>)
+                  : null;
+              const isPlan =
+                parsed.data.toolName === "ExitPlanMode" ||
+                schemaRecord?.interaction === "plan_approval";
+              const detail =
+                parsed.data.questions?.[0]?.question?.trim() ||
+                parsed.data.prompt?.trim() ||
+                parsed.data.toolName;
+              scheduleWebPushInteractionOpen({
+                kind: isPlan ? "plan" : "question",
+                key,
+                pendingMap: pendingUserInputs,
+                workspace,
+                sessionId: parsed.data.sessionId,
+                interactionId: parsed.data.requestId,
+                ...(detail ? { detail } : {}),
+                client,
+              });
+            }
             // agent 为恢复丢失的 protocol id 会重发同一业务 requestId。
             // host 需要刷新可响应的 protocolRequestId，但不能重复广播给 UI，
             // 否则多问题 AskUserQuestion 会在用户翻到后续问题时被重置回第一页。
@@ -3472,8 +3862,19 @@ export function createZCodeAgentService(
             void client.respond(request.id, { browsers: [] });
             return;
           }
+          const browserWorkspaceIdentity =
+            workspace.workspaceIdentity ?? parsed.data.workspaceIdentity;
+          const browserRemoteSessionId = workspace.remoteSessionId ?? parsed.data.remoteSessionId;
           void executor
-            .list(parsed.data)
+            .list({
+              ...parsed.data,
+              // worktree 会话的 CLI directory 与主项目不同；统一归一到所属 CLI runtime 的主工作区，
+              // 确保浏览器上下文与 closeTaskSessions 按同一归属主仓库匹配。
+              workspaceKey: resolveWorkspaceKey(workspace),
+              workspacePath: workspace.workspacePath,
+              ...(browserWorkspaceIdentity ? { workspaceIdentity: browserWorkspaceIdentity } : {}),
+              ...(browserRemoteSessionId ? { remoteSessionId: browserRemoteSessionId } : {}),
+            })
             .then((browsers) => client.respond(request.id, { browsers }))
             .catch((error: unknown) => {
               void client.respondError(request.id, {
@@ -3512,6 +3913,9 @@ export function createZCodeAgentService(
             });
             return;
           }
+          const browserWorkspaceIdentity =
+            workspace.workspaceIdentity ?? parsed.data.workspaceIdentity;
+          const browserRemoteSessionId = workspace.remoteSessionId ?? parsed.data.remoteSessionId;
           void executor
             .execute({
               requestId: parsed.data.requestId,
@@ -3522,16 +3926,10 @@ export function createZCodeAgentService(
                 : {}),
               sessionId: parsed.data.sessionId,
               ...(parsed.data.turnId ? { turnId: parsed.data.turnId } : {}),
-              workspaceKey: parsed.data.workspaceKey ?? resolveWorkspaceKey(workspace),
-              workspacePath: parsed.data.workspacePath ?? workspace.workspacePath,
-              ...((parsed.data.workspaceIdentity ?? workspace.workspaceIdentity)
-                ? {
-                    workspaceIdentity: parsed.data.workspaceIdentity ?? workspace.workspaceIdentity,
-                  }
-                : {}),
-              ...(parsed.data.remoteSessionId
-                ? { remoteSessionId: parsed.data.remoteSessionId }
-                : {}),
+              workspaceKey: resolveWorkspaceKey(workspace),
+              workspacePath: workspace.workspacePath,
+              ...(browserWorkspaceIdentity ? { workspaceIdentity: browserWorkspaceIdentity } : {}),
+              ...(browserRemoteSessionId ? { remoteSessionId: browserRemoteSessionId } : {}),
               clientMode: parsed.data.clientMode ?? "desktop-continuous",
               sessionContext: parsed.data.sessionContext ?? "live",
               command: parsed.data.command,
@@ -4355,9 +4753,18 @@ export function createZCodeAgentService(
   async function sessionDeletionClient(
     workspace: ZCodeAgentWorkspaceTarget,
   ): Promise<ZCodeProtocolClient> {
-    return isLocalActiveWorkspaceClient(workspace)
-      ? await getReadOnlyClient(workspace, "existing-only").catch(() => getPluginManagementClient())
-      : await getReadOnlyClient(workspace, "existing-only");
+    try {
+      return await getReadOnlyClient(workspace, "existing-only");
+    } catch (error) {
+      const runtimeUnavailable =
+        error instanceof Error &&
+        "code" in error &&
+        error.code === ZCODE_AGENT_RUNTIME_UNAVAILABLE_CODE;
+      if (!runtimeUnavailable || !isLocalActiveWorkspaceClient(workspace)) {
+        throw error;
+      }
+      return getPluginManagementClient();
+    }
   }
 
   async function resolveGlobalSavedWorkflowCarrier(): Promise<{
@@ -4454,6 +4861,25 @@ export function createZCodeAgentService(
     sessionEventSequenceStates.clear();
     pendingPermissions.clear();
     pendingUserInputs.clear();
+    for (const timer of pendingInteractionPushTimers.values()) {
+      clearTimeout(timer);
+    }
+    pendingInteractionPushTimers.clear();
+    const disposeCancelledIds = new Set<string>();
+    for (const entry of pendingInteractionPushes.values()) {
+      disposeCancelledIds.add(entry.interactionId);
+    }
+    for (const entry of activeWebPushInteractions.values()) {
+      disposeCancelledIds.add(entry.interactionId);
+    }
+    if (options?.webPushService) {
+      for (const interactionId of disposeCancelledIds) {
+        options.webPushService.cancelPendingInteractionNotification(interactionId);
+      }
+    }
+    pendingInteractionPushes.clear();
+    activeWebPushInteractions.clear();
+    interactionDetailsById.clear();
     pendingProviderRuntimeHeaders.clear();
     for (const pending of pendingSessionRuntimePreferences.values()) {
       clearTimeout(pending.timeout);
@@ -5114,11 +5540,29 @@ export function createZCodeAgentService(
     },
     async executeSessionDeletion(params) {
       const client = await sessionDeletionClient(params.workspace);
-      return client.request(
+      const result = await client.request(
         V4_METHODS.sessionDeletionExecute,
         params,
         v4SessionDeletionResultSchema,
       );
+      if (result.status === "deleted" && result.sessionIds.length > 0) {
+        await closeTaskBrowserSessionsBestEffort(
+          options?.browserControlExecutor,
+          {
+            workspacePath: params.workspace.workspacePath,
+            ...(params.workspace.workspaceIdentity
+              ? { workspaceIdentity: params.workspace.workspaceIdentity }
+              : {}),
+            sessionIds: result.sessionIds,
+          },
+          (error) =>
+            logger.warn(undefined, "归档永久删除后回收浏览器会话失败", {
+              sessionIds: result.sessionIds,
+              error: error instanceof Error ? error.message : String(error),
+            }),
+        );
+      }
+      return result;
     },
 
     async measureSessionData(params) {
@@ -5135,10 +5579,31 @@ export function createZCodeAgentService(
       if (!isLocalActiveWorkspaceClient(workspace)) throw new Error("project.data-local-only");
       // 会话可能已加载在该 cwd 的 Agent 进程里：必须由那个进程删除，它才能判断运行中并释放会话；
       // 绝不为删除拉起该项目的 Agent（文件夹可能已不存在），没有进程时交给管理面进程。
-      const client = await getReadOnlyClient(workspace, "existing-only").catch(() =>
-        getPluginManagementClient(),
+      const client = await sessionDeletionClient(workspace);
+      const result = await client.request(
+        V4_METHODS.sessionDataPurge,
+        params,
+        v4SessionDataPurgeResultSchema,
       );
-      return client.request(V4_METHODS.sessionDataPurge, params, v4SessionDataPurgeResultSchema);
+      const deletedSessionIds = [...new Set(result.deleted.map((entry) => entry.sessionId))];
+      if (deletedSessionIds.length > 0) {
+        await closeTaskBrowserSessionsBestEffort(
+          options?.browserControlExecutor,
+          {
+            workspacePath: workspace.workspacePath,
+            ...(workspace.workspaceIdentity
+              ? { workspaceIdentity: workspace.workspaceIdentity }
+              : {}),
+            sessionIds: deletedSessionIds,
+          },
+          (error) =>
+            logger.warn(undefined, "项目数据清理后回收浏览器会话失败", {
+              sessionIds: deletedSessionIds,
+              error: error instanceof Error ? error.message : String(error),
+            }),
+        );
+      }
+      return result;
     },
 
     async getTaskTokenUsage(params: ZCodeAgentTaskTokenUsageParams) {
@@ -6128,7 +6593,7 @@ export function createZCodeAgentService(
     },
 
     async createAutomation(params: ZCodeAgentCreateAutomationParams) {
-      return automationService.create({
+      const created = await automationService.create({
         projectId: params.projectId,
         title: params.title,
         cronExpr: params.cronExpr,
@@ -6143,10 +6608,12 @@ export function createZCodeAgentService(
         endAt: params.endAt,
         scheduleRule: params.scheduleRule,
       });
+      options?.onAutomationChanged?.(created.automationId);
+      return created;
     },
 
     async updateAutomation(params: ZCodeAgentUpdateAutomationParams) {
-      return automationService.update(
+      const updated = await automationService.update(
         params.automationId,
         {
           title: params.title,
@@ -6166,6 +6633,8 @@ export function createZCodeAgentService(
           workspaceIdentity: params.workspaceIdentity,
         },
       );
+      if (updated) options?.onAutomationChanged?.(updated.automationId);
+      return updated;
     },
 
     async deleteAutomation(params: ZCodeAgentAutomationIdParams) {
@@ -6173,27 +6642,30 @@ export function createZCodeAgentService(
         workspacePath: params.workspacePath,
         workspaceIdentity: params.workspaceIdentity,
       });
+      options?.onAutomationChanged?.(params.automationId);
     },
 
     async setAutomationEnabled(params: ZCodeAgentSetAutomationEnabledParams) {
-      return automationService.setEnabled(params.automationId, params.enabled, {
+      await automationService.setEnabled(params.automationId, params.enabled, {
         workspacePath: params.workspacePath,
         workspaceIdentity: params.workspaceIdentity,
       });
+      options?.onAutomationChanged?.(params.automationId);
     },
 
     async restartAutomation(params: ZCodeAgentAutomationIdParams) {
-      return automationService.restart(params.automationId, {
+      await automationService.restart(params.automationId, {
         workspacePath: params.workspacePath,
         workspaceIdentity: params.workspaceIdentity,
       });
+      options?.onAutomationChanged?.(params.automationId);
     },
 
     async runAutomationNow(params: ZCodeAgentAutomationIdParams) {
       const dispatch = options?.onAutomationManualRunRequested;
-      if (!dispatch) {
+      if (!dispatch || options?.canDispatchAutomationManualRun?.() === false) {
         // runNow 会先写 manual run 并占用 single-flight claim；dispatcher
-        // 缺失是同步可判定的配置错误，必须在认领前失败，不能依赖 stale 崩溃回收。
+        // 缺失或已关闭是同步可判定的错误，必须在认领前失败，不能写库或依赖 stale 回收。
         throw new Error("Automation immediate dispatcher is unavailable.");
       }
       const claimed = await automationService.runNow(params.automationId, {
@@ -6313,13 +6785,15 @@ export function createZCodeAgentService(
       const logTraceId = sessionTraceId ?? params.inputId;
       const browserAmbientContext =
         params.browserAmbientContext ??
-        (await collectBrowserAmbientContext(options?.browserControlExecutor, {
-          sessionId: params.sessionId,
-          workspacePath: params.workspacePath,
-          ...(params.workspaceIdentity ? { workspaceIdentity: params.workspaceIdentity } : {}),
-          ...(params.remoteSessionId ? { remoteSessionId: params.remoteSessionId } : {}),
-          ...(params.clientMode ? { clientMode: params.clientMode } : {}),
-        }));
+        (options?.serviceAuthorityMode === "standalone-server"
+          ? undefined
+          : await collectBrowserAmbientContext(options?.browserControlExecutor, {
+              sessionId: params.sessionId,
+              workspacePath: params.workspacePath,
+              ...(params.workspaceIdentity ? { workspaceIdentity: params.workspaceIdentity } : {}),
+              ...(params.remoteSessionId ? { remoteSessionId: params.remoteSessionId } : {}),
+              ...(params.clientMode ? { clientMode: params.clientMode } : {}),
+            }));
       const protocolParams: ZCodeAgentSendPromptParams = {
         ...params,
         ...(browserAmbientContext ? { browserAmbientContext } : {}),
@@ -7276,15 +7750,20 @@ export function createZCodeAgentService(
               : ("desktop" as const),
         };
         envelope = { ...envelope, payload };
-        const browserAmbientContext = await measure("host.browser_context", () =>
-          collectBrowserAmbientContext(options?.browserControlExecutor, {
-            sessionId,
-            workspacePath: params.workspacePath,
-            ...(params.workspaceIdentity ? { workspaceIdentity: params.workspaceIdentity } : {}),
-            ...(params.remoteSessionId ? { remoteSessionId: params.remoteSessionId } : {}),
-            clientMode: commandClientMode,
-          }),
-        );
+        const browserAmbientContext =
+          options?.serviceAuthorityMode === "standalone-server"
+            ? undefined
+            : await measure("host.browser_context", () =>
+                collectBrowserAmbientContext(options?.browserControlExecutor, {
+                  sessionId,
+                  workspacePath: params.workspacePath,
+                  ...(params.workspaceIdentity
+                    ? { workspaceIdentity: params.workspaceIdentity }
+                    : {}),
+                  ...(params.remoteSessionId ? { remoteSessionId: params.remoteSessionId } : {}),
+                  clientMode: commandClientMode,
+                }),
+              );
         if (browserAmbientContext) {
           envelope = {
             ...envelope,
@@ -7321,6 +7800,18 @@ export function createZCodeAgentService(
       // timeout/watchdog。放宽到审核领域 deadline 只会掩盖串行协议队列死锁。
       // duplicate 只证明 commandId 曾处理过，不证明其目标仍是当前 session 配置。
       // 旧 B 命令在用户已切 C 后重放时，不能借 duplicate 把派生缓存再改回 B。
+      if (
+        envelope.type === "resolveInteraction" &&
+        (ack.status === "accepted" || ack.status === "duplicate" || ack.status === "noop")
+      ) {
+        const interactionId = (envelope.payload as { interactionId?: string } | null)
+          ?.interactionId;
+        cancelWebPushInteraction({
+          workspace: params,
+          sessionId: envelope.sessionId,
+          interactionId,
+        });
+      }
       return ack;
     },
 
@@ -8090,7 +8581,24 @@ export function createZCodeAgentService(
   inProcessPluginUserOptionsReaders.set(service, {
     readPluginUserOptions: (params) => pluginHostQueries.readPluginUserOptions(params),
   });
+  inProcessInteractionDetailReaders.set(
+    service,
+    (interactionId) => interactionDetailsById.get(interactionId)?.detail,
+  );
   return service;
+}
+
+const inProcessInteractionDetailReaders = new WeakMap<
+  IZCodeAgentService,
+  (interactionId: string) => string | undefined
+>();
+
+/** 只由 node.ts / 测试装配在进程内读取交互详情缓存，不经 RPC 暴露。 */
+export function getInProcessPendingInteractionDetail(
+  service: IZCodeAgentService,
+  interactionId: string,
+): string | undefined {
+  return inProcessInteractionDetailReaders.get(service)?.(interactionId);
 }
 
 /**
