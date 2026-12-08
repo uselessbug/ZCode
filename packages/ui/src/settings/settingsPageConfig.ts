@@ -283,12 +283,17 @@ const DESKTOP_ONLY_SETTINGS_SECTIONS = new Set<SettingsSectionId>([
   "remoteDevices",
   "dataSync",
   "shares",
-  "worktrees",
 ]);
 
+/**
+ * Worktrees 经 IManagedWorktreeInventoryService 提供：桌面始终可用；
+ * 独立 Web 本地连接在 Host 暴露该服务时同样可用，手机远控 relay 不提供。
+ */
 export function isSettingsSectionAvailable(
   section: SettingsSectionId,
   isDesktop: boolean,
+  canManageWorktrees = false,
 ): boolean {
+  if (section === "worktrees") return isDesktop || canManageWorktrees;
   return isDesktop || !DESKTOP_ONLY_SETTINGS_SECTIONS.has(section);
 }

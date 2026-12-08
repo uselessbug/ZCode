@@ -86,6 +86,8 @@ import { AnimatedTerminalPanel } from "@/app-shell/AnimatedTerminalPanel.js";
 import { SIDE_PANE_DEFAULT_EXPANDED_SIZE } from "@/app-shell/sidePaneLayout.js";
 import { useAnimatedResizablePanel } from "@/app-shell/useAnimatedResizablePanel.js";
 import { ensureTaskNavigationWorkspace } from "@/app-shell/taskNavigationWorkspace.js";
+import { subscribeNotificationTaskNavigation } from "@/app-shell/useWorkspaceTaskNavigation.js";
+import { EmbeddedBrowserSupportProvider } from "@/hooks/embeddedBrowserSupport.js";
 
 import {
   resolveWorkspaceShellPanelRadiusPx,
@@ -304,7 +306,11 @@ export const WorkspaceShellLayout = memo(function WorkspaceShellLayout(
 ) {
   return (
     <ProjectDirectoryProvider isDesktop={props.isDesktop}>
-      <WorkspaceShellLayoutContent {...props} />
+      <EmbeddedBrowserSupportProvider
+        supported={props.supportsEmbeddedBrowser ?? Boolean(props.isDesktop)}
+      >
+        <WorkspaceShellLayoutContent {...props} />
+      </EmbeddedBrowserSupportProvider>
     </ProjectDirectoryProvider>
   );
 });
@@ -496,6 +502,12 @@ const WorkspaceShellLayoutContent = memo(function WorkspaceShellLayoutComponent(
   );
   const isLinuxDesktop = Boolean(isDesktop && !isMacDesktop && !isWindowsDesktop);
   const isWebRemoteControlShell = Boolean(webRemoteControlWorkspaceSwitcher);
+  // 设置里的“新建技能/插件试用”走 Root 草稿入口，未经过 sidebar 的手机导航回调。
+  // 复用已有按 workspace/identity 隔离的待插入请求，等目录准备成功后才进入聊天消费。
+  const pendingComposerPrefill = useZCodeSessionStore(
+    (state) =>
+      state.getWorkspaceState(workspaceAbsPath, workspaceIdentity).composerTextInsertRequest,
+  );
   // Windows/Linux 原先遗漏外层留白，导致独立面板贴住窗口边缘；桌面统一使用 4px 间距。
   const hasDesktopPanelInset = isMacDesktop || isWindowsDesktop || isLinuxDesktop;
   const usesInlineWindowControls = Boolean(isWindowsDesktop || isLinuxDesktop);
@@ -551,6 +563,12 @@ const WorkspaceShellLayoutContent = memo(function WorkspaceShellLayoutComponent(
   const [isWebRemoteControlMobileViewport, setIsWebRemoteControlMobileViewport] = useState(
     getIsWebRemoteControlMobileViewport,
   );
+  // 独立云端 Web 没有 relay switcher：非桌面一律常驻手机壳层。MobileShell 在宽视口内部
+  // 直接渲染 children(wideContent)，因此常驻挂载才能在横竖屏（390px <-> 844px）切换时
+  // 不卸载组件、不丢失 currentPage === "chat"；紧凑宽度仍只在窄视口生效。
+  const isMobileWorkspaceShellActive = isWebRemoteControlShell || !isDesktop;
+  const isCompactMobileWorkspace =
+    isWebRemoteControlShell || (!isDesktop && isWebRemoteControlMobileViewport);
   const [isWebRemoteControlNavigationDragging, setIsWebRemoteControlNavigationDragging] =
     useState(false);
   const webRemoteControlNavigationHeightRef = useRef(webRemoteControlNavigationHeightPx);
@@ -978,7 +996,7 @@ const WorkspaceShellLayoutContent = memo(function WorkspaceShellLayoutComponent(
   }, [isWebRemoteControlNavigationCollapsed, webRemoteControlNavigationHeightPx]);
   useEffect(() => {
     if (
-      !isWebRemoteControlShell ||
+      (isDesktop && !isWebRemoteControlShell) ||
       typeof window === "undefined" ||
       typeof window.matchMedia !== "function"
     ) {
@@ -1002,7 +1020,7 @@ const WorkspaceShellLayoutContent = memo(function WorkspaceShellLayoutComponent(
     return () => {
       mediaQueryList.removeListener(syncMobileViewport);
     };
-  }, [isWebRemoteControlShell]);
+  }, [isDesktop, isWebRemoteControlShell]);
 
   useEffect(() => {
     if (!isWebRemoteControlShell || typeof window === "undefined") {
@@ -1310,7 +1328,7 @@ const WorkspaceShellLayoutContent = memo(function WorkspaceShellLayoutComponent(
         return;
       }
       showChatMainView();
-      onCreateTask(request);
+      return onCreateTask(request);
     },
     [onCreateTask, showChatMainView, workspaceReadOnlyReason],
   );
@@ -1409,6 +1427,25 @@ const WorkspaceShellLayoutContent = memo(function WorkspaceShellLayoutComponent(
       }
     },
     [handleSelectTask, intl, isWebRemoteControlShell, showChatMainView, tabStoreApi],
+  );
+  // 系统通知点击：Root 解析出真实 workspace 后，走与侧栏点击任务完全一致的选择路径，
+  // 窄屏单栏壳层同时递增序号，让停在 Home 的手机立即切入目标会话的 Chat。
+  const [revealChatRequestId, setRevealChatRequestId] = useState(0);
+  const selectTaskInChatRef = useRef(handleSelectTaskInChat);
+  useLayoutEffect(() => {
+    selectTaskInChatRef.current = handleSelectTaskInChat;
+  }, [handleSelectTaskInChat]);
+  useEffect(
+    () =>
+      subscribeNotificationTaskNavigation((request) => {
+        selectTaskInChatRef.current(
+          request.workspacePath,
+          request.taskId,
+          request.workspaceIdentity,
+        );
+        if (request.revealChat) setRevealChatRequestId((requestId) => requestId + 1);
+      }),
+    [],
   );
   // 中枢直接启动 accepted 后切到新会话（run 卡已在顶部）：复用运行历史那条导航，
   // target 恒带工作流所属项目坐标（不变式 7），remoteSessionId 决定连接 endpoint。
@@ -1644,8 +1681,8 @@ const WorkspaceShellLayoutContent = memo(function WorkspaceShellLayoutComponent(
   const draftProjectId = useZCodeSessionStore(
     (state) => state.getWorkspaceState(workspaceAbsPath, workspaceIdentity).draftProjectId ?? null,
   );
-  // worktree 复选框对桌面的 Git 项目草稿开放，本地与远程项目相同（docs/git/worktree.md §3.1、§3.13）；
-  // 手机与 Web 不提供创建入口。
+  // worktree 复选框对 Git 项目草稿开放：桌面本地与远程项目相同（docs/git/worktree.md §3.1、§3.13），
+  // 独立 Web 本地连接需 Host 提供 managedWorktreeService；手机远控不提供创建入口。
   const worktreeEligible =
     activeWorkspacePurpose === "project" &&
     !isOfficeMode &&
@@ -1725,7 +1762,7 @@ const WorkspaceShellLayoutContent = memo(function WorkspaceShellLayoutComponent(
           showEditProject
           workspacePath={workspaceAbsPath}
           workspaceIdentity={workspaceIdentity}
-          compactForRemoteControl={isWebRemoteControlShell}
+          compactForRemoteControl={isCompactMobileWorkspace}
           onCreateTask={handleCreateTaskInChat}
           onSelectConversationWorkspace={handleSelectConversationWorkspace}
           allowRemoteWorkspace={allowRemoteWorkspace}
@@ -1769,7 +1806,7 @@ const WorkspaceShellLayoutContent = memo(function WorkspaceShellLayoutComponent(
               gitSummary={gitState.summary}
               dirtyFileCount={gitDirtyFileCount}
               onRefreshGit={handleRefreshGit}
-              compactForRemoteControl={isWebRemoteControlShell}
+              compactForRemoteControl={isCompactMobileWorkspace}
               className="px-0 pt-0"
               popoverClassName="w-72"
               branchListClassName="max-h-48"
@@ -1803,6 +1840,7 @@ const WorkspaceShellLayoutContent = memo(function WorkspaceShellLayoutComponent(
       handleRefreshGit,
       handleSelectConversationWorkspace,
       handleCreateTaskInChat,
+      isCompactMobileWorkspace,
       isWebRemoteControlShell,
       onOpenRemoteWorkspace,
       onConnectRemote,
@@ -2118,7 +2156,7 @@ const WorkspaceShellLayoutContent = memo(function WorkspaceShellLayoutComponent(
       onBrowserPageMetadataChange={handleBrowserPageMetadataChange}
       onSelectGitSource={setGitSelectedSourceId}
       mobileOverlay={options.mobileOverlay}
-      mobileStacked={isWebRemoteControlShell}
+      mobileStacked={isCompactMobileWorkspace}
     />
   );
   const sidePanePanel = renderSidePanePanel();
@@ -2141,6 +2179,82 @@ const WorkspaceShellLayoutContent = memo(function WorkspaceShellLayoutComponent(
     [workspaceKey, isSidebarVisible],
   );
 
+  // 手机 Home 的侧栏回调：每次 render 内联新建 lambda 会击穿 WorkspaceSidebar 的 memo。
+  // mobile 对象每次由手机壳层重建，但 navigateToChat 自身是稳定的 useCallback；
+  // 这里只持有最新的 mobile 引用，回调在顶层用 useCallback 保持引用稳定。
+  const mobileSidebarNavRef = useRef<{ navigateToChat(): void } | null>(null);
+  const handleMobileSelectTask = useCallback(
+    (
+      targetWorkspacePath: string,
+      taskId: string,
+      targetWorkspaceIdentity?: string,
+      targetRemoteSessionId?: string,
+      expectedUnreadAt?: number,
+    ) => {
+      handleSelectTaskInChat(
+        targetWorkspacePath,
+        taskId,
+        targetWorkspaceIdentity,
+        targetRemoteSessionId,
+        expectedUnreadAt,
+      );
+      mobileSidebarNavRef.current?.navigateToChat();
+    },
+    [handleSelectTaskInChat],
+  );
+  const handleMobileStartDraftInWorkspace = useCallback(
+    (
+      targetWorkspacePath: string,
+      targetWorkspaceIdentity?: string,
+      targetWorkspacePurpose?: import("@zcode/shared").WorkspacePurpose,
+      createSource?: import("@zcode/shared").SessionCreateSource,
+    ) => {
+      handleStartDraftInWorkspaceInChat(
+        targetWorkspacePath,
+        targetWorkspaceIdentity,
+        targetWorkspacePurpose,
+        createSource,
+      );
+      mobileSidebarNavRef.current?.navigateToChat();
+    },
+    [handleStartDraftInWorkspaceInChat],
+  );
+  const createTaskThenRevealChat = useCallback(
+    async (
+      handler: (request?: import("./types.js").CreateTaskRequest) => void | Promise<void>,
+      request?: import("./types.js").CreateTaskRequest,
+    ) => {
+      const nextRequest = typeof request === "string" ? { provider: request } : { ...request };
+      const prevOnComplete = nextRequest.onComplete;
+      await handler({
+        ...nextRequest,
+        onComplete: () => {
+          prevOnComplete?.();
+          mobileSidebarNavRef.current?.navigateToChat();
+        },
+      });
+    },
+    [],
+  );
+  const handleMobileCreateTask = useCallback(
+    (request?: import("./types.js").CreateTaskRequest) =>
+      createTaskThenRevealChat(handleCreateTaskInChat, request),
+    [createTaskThenRevealChat, handleCreateTaskInChat],
+  );
+  const handleMobileCreateConversationTask = useCallback(
+    (request?: import("./types.js").CreateTaskRequest) =>
+      createTaskThenRevealChat(onCreateConversationTask ?? handleCreateTaskInChat, request),
+    [createTaskThenRevealChat, handleCreateTaskInChat, onCreateConversationTask],
+  );
+  const handleMobileOpenAutomations = useCallback(() => {
+    handleOpenAutomations();
+    mobileSidebarNavRef.current?.navigateToChat();
+  }, [handleOpenAutomations]);
+  const handleMobileOpenPluginStore = useCallback(() => {
+    handleOpenPluginStore();
+    mobileSidebarNavRef.current?.navigateToChat();
+  }, [handleOpenPluginStore]);
+
   // 手机 home 与桌面 sidebar 共用同一个项目入口；Shell 只接收导航完成事件。
   // 侧栏不消费代码预览；该回调随 session 变化，传入会让无关列表穿透 memo。
   const renderWorkspaceSidebar = (mobile?: {
@@ -2160,12 +2274,24 @@ const WorkspaceShellLayoutContent = memo(function WorkspaceShellLayoutComponent(
             }
           : handleOpenSidebarFiles
       }
-      onSelectTask={handleSelectTaskInChat}
-      onStartDraftInWorkspace={handleStartDraftInWorkspaceInChat}
+      onSelectTask={
+        mobile && !isWebRemoteControlShell ? handleMobileSelectTask : handleSelectTaskInChat
+      }
+      onStartDraftInWorkspace={
+        mobile && !isWebRemoteControlShell
+          ? handleMobileStartDraftInWorkspace
+          : handleStartDraftInWorkspaceInChat
+      }
       onOpenBrowserUrl={handleOpenBrowserUrl}
       fileTreeOpenRequest={fileTreeOpenRequest}
-      onCreateTask={handleCreateTaskInChat}
-      onCreateConversationTask={onCreateConversationTask ?? handleCreateTaskInChat}
+      onCreateTask={
+        mobile && !isWebRemoteControlShell ? handleMobileCreateTask : handleCreateTaskInChat
+      }
+      onCreateConversationTask={
+        mobile && !isWebRemoteControlShell
+          ? handleMobileCreateConversationTask
+          : (onCreateConversationTask ?? handleCreateTaskInChat)
+      }
       onCreateConversationTaskOnSource={onCreateConversationTaskOnSource}
       onOpenFolderFromWorkspaceMenu={onOpenFolderFromWorkspaceMenu}
       onOpenRemoteWorkspace={onOpenRemoteWorkspace}
@@ -2195,9 +2321,13 @@ const WorkspaceShellLayoutContent = memo(function WorkspaceShellLayoutComponent(
       goBackShortcutLabel={goBackShortcutLabel}
       goForwardShortcutLabel={goForwardShortcutLabel}
       onOpenCommandCenter={handleOpenCommandCenter}
-      onOpenAutomations={handleOpenAutomations}
+      onOpenAutomations={
+        mobile && !isWebRemoteControlShell ? handleMobileOpenAutomations : handleOpenAutomations
+      }
       automationsActive={workspaceMainView === "automations"}
-      onOpenPluginStore={handleOpenPluginStore}
+      onOpenPluginStore={
+        mobile && !isWebRemoteControlShell ? handleMobileOpenPluginStore : handleOpenPluginStore
+      }
       pluginStoreActive={workspaceMainView === "plugin-store"}
       navPrimarySlot={navPrimarySlot}
       // 桌面没有 mobile 导航动作；内联包装曾让右侧开关穿透侧栏 memo，重复渲染全部项目。
@@ -2221,10 +2351,19 @@ const WorkspaceShellLayoutContent = memo(function WorkspaceShellLayoutComponent(
     />
   );
 
+  // 手机 Home 经此入口渲染侧栏：先把最新的手机导航入口交给稳定回调读取，再渲染同一棵侧栏。
+  const renderMobileTaskHome = (mobile: {
+    navigateToChat(): void;
+    setSwitching(switching: boolean): void;
+  }) => {
+    mobileSidebarNavRef.current = mobile;
+    return renderWorkspaceSidebar(mobile);
+  };
+
   // 断点切换曾卸载查看 Reporter，伪造离开后返回并清掉手动未读。
   // 同一 Shell 持有查看与手机导航，只替换布局内容；真实 Home/后台仍立即撤销查看。
   const renderRemoteShell = (wideContent: ReactNode) =>
-    webRemoteControlWorkspaceSwitcher ? (
+    isMobileWorkspaceShellActive ? (
       <WebRemoteControlMobileShell
         isMobileViewport={isWebRemoteControlMobileViewport}
         taskViewEnabled={
@@ -2234,10 +2373,16 @@ const WorkspaceShellLayoutContent = memo(function WorkspaceShellLayoutComponent(
         activeWorkspaceIdentity={workspaceIdentity}
         activeWorkspacePath={workspaceAbsPath}
         initialNavigationIntent={initialWebRemoteControlMobileNavigationIntent}
+        composerPrefillRequestId={
+          !isWebRemoteControlShell && activeTaskId === null
+            ? pendingComposerPrefill?.requestId
+            : undefined
+        }
+        revealChatRequestId={revealChatRequestId}
         webRemoteControlTerminalTransportState={webRemoteControlTerminalTransportState}
         isSidePaneOpen={isSidePaneOpen}
         onCloseSidePane={isSidePaneOpen ? handleToggleSidePane : undefined}
-        renderTaskHome={renderWorkspaceSidebar}
+        renderTaskHome={renderMobileTaskHome}
         switcher={webRemoteControlWorkspaceSwitcher}
         renderChatHeader={() =>
           shouldRenderWorkspaceHeader ? (
@@ -2413,7 +2558,7 @@ const WorkspaceShellLayoutContent = memo(function WorkspaceShellLayoutComponent(
                   workspacePath={workspaceAbsPath}
                   workspaceIdentity={workspaceIdentity}
                   isDesktop={isDesktop === true}
-                  compactForRemoteControl={isWebRemoteControlShell}
+                  compactForRemoteControl={isCompactMobileWorkspace}
                   sessionId={activeTaskId}
                   provider={activeTaskProvider ?? undefined}
                   onSessionCreated={handleV4SessionCreated}
@@ -3035,7 +3180,7 @@ const WorkspaceShellLayoutContent = memo(function WorkspaceShellLayoutComponent(
       isWindowsDesktop={isWindowsDesktop}
       headerTestId={TID_APP_HEADER}
     >
-      {isWebRemoteControlShell ? renderRemoteShell(wideContent) : wideContent}
+      {isMobileWorkspaceShellActive ? renderRemoteShell(wideContent) : wideContent}
     </DesktopWindowFrame>
   );
 });

@@ -32,6 +32,8 @@ interface MemorySettingsPageProps {
   workspacePath?: string | null;
   workspaceIdentity?: string | null;
   isDesktop: boolean;
+  /** 独立 Web 直连自身服务器；官方 relay 手机远控保持上游「仅桌面可看项目记忆」边界。 */
+  isStandaloneWeb?: boolean;
   workspaceDisplayNames: readonly string[];
 }
 
@@ -47,6 +49,7 @@ export function MemorySettingsPage(props: MemorySettingsPageProps) {
         services={services}
         device={LOCAL_MEMORY_DEVICE}
         isDesktop={false}
+        isStandaloneWeb={props.isStandaloneWeb}
         workspaceDisplayNames={props.workspaceDisplayNames}
       />
     </ServiceProvider>
@@ -108,11 +111,13 @@ function MemoryDeviceSettings({
   services,
   device,
   isDesktop,
+  isStandaloneWeb = false,
   workspaceDisplayNames,
 }: {
   services: IServiceAccessor;
   device: SettingsScopeDevice;
   isDesktop: boolean;
+  isStandaloneWeb?: boolean;
   workspaceDisplayNames: readonly string[];
 }) {
   const { intl } = useZCodeIntl();
@@ -179,7 +184,9 @@ function MemoryDeviceSettings({
           memoryService={services.memoryService}
           onMemoryEnabledChange={onMemoryEnabledChange}
           disabled={loading || saving || Boolean(readError)}
-          projectMemoryViewerAvailable={isDesktop && isLocal}
+          // 独立 Web 的 base Host 就是服务器本机，页内读写服务端项目记忆；
+          // 桌面仍要求本机设备，relay 手机远控保持不可用。
+          projectMemoryViewerAvailable={(isDesktop || isStandaloneWeb) && isLocal}
           remoteDevice={!isLocal}
           workspaceDisplayNames={workspaceDisplayNames}
         />
@@ -188,7 +195,10 @@ function MemoryDeviceSettings({
   );
 }
 
-type MemoryCatalogService = Pick<IMemoryService, "listProjectMemories">;
+type MemoryCatalogService = Pick<
+  IMemoryService,
+  "listProjectMemories" | "readProjectMemoryFile" | "saveProjectMemoryFile"
+>;
 
 function normalizeWorkspaceDisplayName(value: string): string {
   const slug = value
@@ -198,6 +208,9 @@ function normalizeWorkspaceDisplayName(value: string): string {
     .slice(0, 48);
   return slug || "project";
 }
+
+/** 无项目对话的记忆工作区 id：`conversations-<16 位 hex>`，label 退化为 "conversations"。 */
+const NON_PROJECT_CONVERSATIONS_WORKSPACE_ID = /^conversations-[0-9a-f]{16}$/i;
 
 function buildWorkspaceDisplayNameMap(names: readonly string[]): ReadonlyMap<string, string> {
   const matches = new Map<string, string>();
@@ -292,6 +305,20 @@ export function MemorySettingsSection({
     }
     return workspaces
       .map((workspace, catalogIndex) => {
+        // 无项目对话不能按 "conversations" 去撞普通项目名（同名项目会被错误改名/合并），
+        // 直接显示本地化名称，且不参与项目名排序。
+        if (NON_PROJECT_CONVERSATIONS_WORKSPACE_ID.test(workspace.id)) {
+          return {
+            catalogIndex,
+            order: Number.POSITIVE_INFINITY,
+            workspace: {
+              ...workspace,
+              label: intl.formatMessage({
+                id: "archives.unclassified",
+              }),
+            },
+          };
+        }
         const slug = normalizeWorkspaceDisplayName(workspace.label);
         return {
           catalogIndex,
@@ -304,7 +331,7 @@ export function MemorySettingsSection({
       })
       .sort((left, right) => left.order - right.order || left.catalogIndex - right.catalogIndex)
       .map(({ workspace }) => workspace);
-  }, [workspaceDisplayNames, workspaces]);
+  }, [intl, workspaceDisplayNames, workspaces]);
   const selectedWorkspace = useMemo(
     () => displayWorkspaces.find((workspace) => workspace.id === selectedWorkspaceId),
     [displayWorkspaces, selectedWorkspaceId],
@@ -377,6 +404,7 @@ export function MemorySettingsSection({
           catalogState={catalogState}
           selectedWorkspace={selectedWorkspace}
           workspaces={displayWorkspaces}
+          memoryService={memoryService}
           onRefresh={handleRefresh}
           onScopeKeyChange={(workspaceId) =>
             runUserAction({

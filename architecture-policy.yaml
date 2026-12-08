@@ -153,6 +153,16 @@ modules:
   - id: server
     roots: [packages/server/src]
     managed: false
+  - id: server-browser-control
+    roots: [packages/server/src/browser-control]
+    managed: true
+    requires: [services, shared, zcode-cli]
+    publicEntrypoints:
+      - packages/server/src/browser-control/index.ts
+      - packages/server/src/browser-control/contract.ts
+    layers:
+      adapters: .
+    owner: browser
   - id: zcode-server-cli
     roots: [packages/zcode-server-cli/src]
     managed: false
@@ -1476,14 +1486,17 @@ modules:
   - id: web-platform
     roots:
       - packages/web/src/platform
+      - packages/web/public/zcode-push-sw.js
     managed: true
     requires:
       - shared
       - ui
       - web
+      - web-push-shared
     publicEntrypoints:
       - packages/web/src/platform/index.ts
       - packages/web/src/platform/contract.ts
+      - packages/web/public/zcode-push-sw.js
     layers:
       adapters: .
     owner: web
@@ -2094,6 +2107,34 @@ modules:
     layers:
       ui: .
 
+  # web-push-shared：Web 通知与 Web Push 共享协议、tag 规则与文案格式
+  - id: web-push-shared
+    roots:
+      - packages/shared/src/web-push
+    managed: true
+    requires: []
+    publicEntrypoints:
+      - packages/shared/src/web-push/index.ts
+      - packages/shared/src/web-push/contract.ts
+    layers:
+      domain: .
+    owner: web
+  # web-push：独立 HTTP Host 的 VAPID 与 RFC 8291 加密投递服务
+  - id: web-push
+    roots:
+      - packages/services/src/web-push
+    managed: true
+    requires:
+      - services
+      - shared
+      - web-push-shared
+    publicEntrypoints:
+      - packages/services/src/web-push/index.ts
+      - packages/services/src/web-push/contract.ts
+    layers:
+      adapters: .
+    owner: web
+
 global:
   # 临时时间戳（2026-09-10）：unmanaged-new-file 只约束此日期之后首次入库的文件。
   # 基于领先 staging 很多的分支开工时，merge-base 之前的"新增"文件不应被追溯。
@@ -2376,6 +2417,20 @@ exceptions:
     rule: unmanaged-new-file
     paths: [packages/ui/src/settings/ProactiveSuggestionsSetting.tsx]
     reason: 已有的主动任务推荐设置行只增加 SettingsRow 的稳定定位 id，不改变引导记录读写和模块依赖；搜索实现独立登记在 settings-search 模块，不把现有引导设置迁入搜索模块。
+  - id: standalone-web-local-host-helpers
+    rule: unmanaged-new-file
+    paths:
+      - apps/zcode-cli/packages/core/src/permission/workspace-isolation.ts
+      - packages/client/src/reconnectingChannelClient.ts
+      - packages/client/src/reconnectingWebSocketClient.ts
+      - packages/client/src/standaloneTerminalOwnerClient.ts
+      - packages/server/src/standaloneAutomationHelpers.ts
+      - packages/server/src/standaloneAutomationRunner.ts
+      - packages/ui/src/hooks/embeddedBrowserSupport.tsx
+      - packages/ui/src/root/standaloneWebNotificationEffects.ts
+      - packages/ui/src/v4/composer/prepareSessionWithDraftRotation.ts
+      - packages/ui/src/settings/WorkspaceFileSearchSection.tsx
+    reason: 独立 Web 本地宿主轻量适配抽离的职责单一辅助文件（重连通道门面、页面级终端 owner 协调、服务端薄调度循环、运维工作区隔离门禁、内嵌浏览器可用性上下文、独立通知跳转与草稿换绑辅助），避免向已有大文件堆叠内联分支；不新增跨包平行状态，接管对应未受管父包不在本次范围内。
   - id: remote-connection-flow-existing-size
     rule: max-file-lines
     paths: [packages/ui/src/remote-connection-flow/index.ts]

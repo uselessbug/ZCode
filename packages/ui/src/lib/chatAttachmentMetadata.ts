@@ -1,5 +1,4 @@
 import {
-  isTextLikeAttachmentFile,
   resolveAttachmentSidePanePreviewKind,
   type AttachmentSidePanePreviewKind,
 } from "@zcode/shared";
@@ -68,13 +67,6 @@ export function inferAttachmentMimeType(filename: string): string {
   if (extension === "avi") return "video/x-msvideo";
   if (extension === "pdf") return "application/pdf";
   return "application/octet-stream";
-}
-
-export function isTextLikeAttachment(attachment: { filename: string; mimeType: string }): boolean {
-  return isTextLikeAttachmentFile(
-    attachment.filename,
-    attachment.mimeType || inferAttachmentMimeType(attachment.filename),
-  );
 }
 
 export function formatAttachmentSize(sizeBytes: number): string {

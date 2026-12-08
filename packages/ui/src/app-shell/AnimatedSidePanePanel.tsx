@@ -1,5 +1,4 @@
 /* eslint-disable max-lines -- Side pane 当前集中承载 tabs、browser/git/code-viewer 内容；完整拆分需按 pane 功能边界继续推进。 */
-import { toast } from "@/components/ui/toast.js";
 import { NewTabLauncher } from "@/new-tab-launcher/index.js";
 import type { CreateTaskRequest } from "@/app-shell/types.js";
 import { ServiceProvider, useComposerClientNamespace } from "@/hooks/useServices.js";
@@ -818,16 +817,8 @@ export function AnimatedSidePanePanel({
     isOfficeMode,
     canOpenSites,
     canOpenSelectionSideConversation,
-  }).map((itemId) => {
-    const item = openTabLauncherItemById[itemId];
-    if (itemId === "browser" && !supportsEmbeddedBrowser) {
-      return {
-        ...item,
-        onOpen: () => toast(intl.formatMessage({ id: "newTab.unavailable" })),
-      };
-    }
-    return item;
-  });
+    supportsEmbeddedBrowser,
+  }).map((itemId) => openTabLauncherItemById[itemId]);
   const closeSidePaneButton =
     isVisible && !mobileOverlay && onCloseSidePane ? (
       <div className="flex shrink-0 items-center gap-1 [app-region:no-drag]">

@@ -50,6 +50,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
+import { logger } from "@/logger.js";
 import {
   formatRemoteWorkspaceDisplayLabel,
   formatRemoteWorkspaceHeaderHostLabel,
@@ -252,6 +253,7 @@ export function WorkspaceHeaderTitleSection({
     taskNativeSessionLogFile,
     providerConfigFile,
     fileManagerLabel,
+    canOpenLocalFiles,
     handleCopyText,
     handleOpenTaskPathInFileManager,
     handleOpenProviderConfig,
@@ -680,6 +682,8 @@ export function WorkspaceHeaderTitleSection({
                 intl={intl}
                 isPinned={isPinned}
                 fileManagerLabel={fileManagerLabel}
+                // 顶栏不传 onOpenTaskFiles：Web 下「文件管理器」与「前往配置」两项自动隐藏。
+                canOpenLocalFiles={canOpenLocalFiles}
                 taskSessionFile={taskSessionFile}
                 activeSessionId={activeSessionId}
                 taskNativeSessionLogFile={taskNativeSessionLogFile}
@@ -770,6 +774,14 @@ export function WorkspaceHeaderTitleSection({
                         previousState: { pinned: isPinned, archived: false },
                         nextState: { pinned: isPinned, archived: false },
                       });
+                    })
+                    .catch((error) => {
+                      // 缺少失败处理会让"标记未读"在独立 Web 上静默失败，用户只看到"没反应"。
+                      logger.error(
+                        "[WorkspaceHeaderSections] Failed to mark task as unread",
+                        error,
+                      );
+                      toast(intl.formatMessage({ id: "taskList.markAsUnreadFailed" }));
                     });
                 }}
                 onOpenTaskFeedback={() => {

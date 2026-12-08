@@ -58,6 +58,7 @@ import { HomeOnlyWorkspaceRows } from "@/project-sidebar/HomeOnlyWorkspaceRows.j
 import { WorkspaceSidebarFooter } from "@/WorkspaceSidebarFooter.js";
 import { SidebarBottomActivity } from "@/sidebar-activity/SidebarBottomActivity.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
+import { useOptionalBaseWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
 import { useTabStoreApi } from "@/store/TabStoreProvider.js";
 import { useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
 import { useZCodeStore } from "@/store/StoreProvider.js";
@@ -184,6 +185,12 @@ export const ProjectSidebar = memo(function ProjectSidebar(props: ProjectSidebar
   const [groupedSticky, setGroupedSticky] = useState<HTMLDivElement | null>(null);
   const [editor, setEditor] = useState<{ project: VirtualProject | null } | null>(null);
   const [creating, setCreating] = useState(false);
+  // 侧栏项目菜单的 Worktrees 入口：桌面始终可用；独立 Web 本地连接在 Host 暴露
+  // IManagedWorktreeInventoryService 时同样可用；手机远控 relay 排除。
+  const baseServices = useOptionalBaseWorkspaceServices();
+  const canManageWorktrees =
+    Boolean(props.isDesktop) ||
+    (!props.isWebRemoteControl && Boolean(baseServices?.managedWorktreeInventoryService));
   // 当前任务只影响远端“创建项目”的默认设备；分组继承在点击时读，
   // 避免本地会话/草稿切换让全部项目的菜单与 Tooltip 重渲染。
   const hasActiveRemoteTask = useZCodeSessionStore((state) =>
@@ -242,7 +249,7 @@ export const ProjectSidebar = memo(function ProjectSidebar(props: ProjectSidebar
               .getWorkspaceState(props.workspacePath, props.workspaceIdentity).draftTaskGroupId ??
             null)
           : null;
-    props.onCreateTask({
+    await props.onCreateTask({
       projectId: projectId ?? null,
       taskGroupId: taskGroupId === undefined ? inheritedGroup : taskGroupId,
       ...(hostId ? { hostId } : {}),
@@ -285,6 +292,7 @@ export const ProjectSidebar = memo(function ProjectSidebar(props: ProjectSidebar
       remoteService={remoteService}
       isDesktop={props.isDesktop}
       isWebRemoteControl={props.isWebRemoteControl}
+      canManageWorktrees={canManageWorktrees}
       onCreateTask={props.onCreateTask}
       onReconnectRemoteWorkspace={props.onReconnectRemoteWorkspace}
       onEdit={setEditor}
@@ -318,7 +326,7 @@ export const ProjectSidebar = memo(function ProjectSidebar(props: ProjectSidebar
           className="flex h-full min-h-0 flex-col overflow-hidden"
         >
           <div
-            className={`h-12 shrink-0 [app-region:drag] ${props.isWebRemoteControl ? "max-md:hidden" : ""}`}
+            className={`h-12 shrink-0 [app-region:drag] ${props.isWebRemoteControl || !props.isDesktop ? "max-md:hidden" : ""}`}
           />
           {/* 内联改名聚焦曾把 hidden 容器横向滚动，导致手机整栏左移；滑动面板只裁切，不允许焦点滚动。 */}
           <div className="relative min-h-0 flex-1 overflow-clip">

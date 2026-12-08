@@ -46,6 +46,8 @@ type Props = Pick<
   > & {
     service?: IProjectService;
     remoteService?: IRemoteProjectService;
+    /** 桌面，或独立 Web 本地连接且 Host 暴露受管 Worktree 清单服务；手机远控为 false。 */
+    canManageWorktrees?: boolean;
     onExpandedChange(project: VirtualProject, expanded: boolean): void;
     onEdit(value: { project: VirtualProject }): void;
     onViewFiles(project: VirtualProject, rootPath: string): Promise<void>;
@@ -62,6 +64,7 @@ export const ProjectSidebarNode = memo(
     remoteService,
     isDesktop,
     isWebRemoteControl,
+    canManageWorktrees,
     onCreateTask,
     onReconnectRemoteWorkspace,
     onExpandedChange,
@@ -84,7 +87,7 @@ export const ProjectSidebarNode = memo(
     // 新建任务与"创建 worktree 中"行共用：远程项目先连接设备，再在项目 workspace 中打开草稿。
     const openProjectDraft = (onComplete?: () => void) =>
       runProjectAction(async () => {
-        onCreateTask({
+        await onCreateTask({
           projectId: project.id,
           taskGroupId: null,
           ...(isWebRemoteControl || remoteHost ? { hostId: project.hostId } : {}),
@@ -116,8 +119,11 @@ export const ProjectSidebarNode = memo(
         additionalActions={[
           ...remoteActions(project),
           // 设置 › Worktrees 按设备管理，并预选项目所在设备与该项目（docs/git/worktree.md §3.10）。
-          // 只在桌面显示；远程项目需要能定位到设备（Source Server 项目）。
-          ...(isDesktop && !isWebRemoteControl && (project.hostId === "local" || sourceServerId)
+          // 桌面与独立 Web 本地连接（Host 暴露清单服务）显示，手机远控排除；
+          // 远程项目需要能定位到设备（Source Server 项目）。
+          ...(canManageWorktrees &&
+          !isWebRemoteControl &&
+          (project.hostId === "local" || sourceServerId)
             ? [
                 {
                   id: "worktrees",

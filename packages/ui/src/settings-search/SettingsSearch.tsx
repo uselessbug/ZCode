@@ -31,10 +31,13 @@ import { resolveDynamicWorkflowModeSettingView } from "@/settings/DynamicWorkflo
 export function SettingsSearch({
   sections,
   availability,
+  canManageWorktrees = false,
   onSelect,
 }: {
   sections: ReturnType<typeof createSettingsPageConfig>["settingsSections"];
   availability: Omit<SettingsSearchAvailability, "workflow">;
+  /** 独立 Web 本地连接且 Host 暴露受管 Worktree 清单服务时开放 worktrees 分区命中。 */
+  canManageWorktrees?: boolean;
   onSelect: (result: SettingsSearchResult) => void;
 }) {
   const { intl } = useZCodeIntl();
@@ -86,7 +89,7 @@ export function SettingsSearch({
   const results = entries
     .flatMap((entry) => {
       if (
-        !isSettingsSectionAvailable(entry.section, availability.desktop) ||
+        !isSettingsSectionAvailable(entry.section, availability.desktop, canManageWorktrees) ||
         (entry.visibility !== "all" && !visible[entry.visibility])
       )
         return [];

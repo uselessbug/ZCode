@@ -52,7 +52,7 @@ export interface WorktreeOpenActions {
   /** 在编辑器中打开；null = 这台设备没有可用编辑器。 */
   editor: EditorInfo | null;
   remoteTarget?: OpenInEditorRemoteTarget;
-  /** 本机或 WSL：可以在文件管理器中显示。 */
+  /** 能打开本机文件的本机宿主（桌面）或 WSL：可以在文件管理器中显示。 */
   canReveal: boolean;
   /** 本机任务 workspacePath 直接打开；远端任务带该设备的 stable identity。 */
   toTaskTarget(task: ManagedWorktreeInventoryTask): WorktreeTaskTarget;
@@ -102,7 +102,10 @@ export function useWorktreeOpenActions(device: SettingsScopeDevice): WorktreeOpe
     return {
       editor,
       ...(remoteTarget ? { remoteTarget } : {}),
-      canReveal: device.kind === "local" || remoteTarget?.kind === "wsl",
+      // 独立 Web 无法在服务器文件管理器中显示本机路径，仅桌面本机（platform.canOpenLocalFiles）或 WSL 提供。
+      canReveal:
+        (device.kind === "local" && Boolean(platform.canOpenLocalFiles)) ||
+        remoteTarget?.kind === "wsl",
       toTaskTarget: (task) =>
         sourceServerId
           ? {
@@ -115,7 +118,7 @@ export function useWorktreeOpenActions(device: SettingsScopeDevice): WorktreeOpe
             }
           : { workspacePath: task.workspacePath, taskId: task.taskId },
     };
-  }, [device.kind, installed, remoteTarget, sourceServerId]);
+  }, [device.kind, installed, platform.canOpenLocalFiles, remoteTarget, sourceServerId]);
 }
 
 /** 主标题：使用它的第一个任务的标题；没有任务时为 `<仓库名> · <bucket>`。 */

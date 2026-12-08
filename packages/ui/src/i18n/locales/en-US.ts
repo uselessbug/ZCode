@@ -435,6 +435,9 @@ const enUS: Record<string, string> = {
   "project.offline": "Offline",
   "project.legacySingleRoot": "Single folder",
   "project.legacyUpgradeRequired": "Upgrade the server to create and edit projects",
+  "project.remoteSingleRootRequired": "A remote project supports exactly one source folder.",
+  "project.remoteProjectRequired": "This workspace requires selecting or creating a project first.",
+  "project.remoteRootImmutable": "A saved project's source folder cannot be changed.",
   "project.unresolved": "Select a project",
   "project.removeEntry": "Remove from this device",
   "project.addFolder": "Add folder to project",
@@ -4110,6 +4113,8 @@ const enUS: Record<string, string> = {
   "settings.personalization.title": "Personalization",
   "settings.personalization.description":
     "Add custom instructions to personalize Agent responses. Instructions apply to future conversations of the local Agent; remote devices need separate configuration.",
+  "settings.personalization.serverDescription":
+    "Add custom instructions to personalize Agent responses. Instructions apply to future conversations of the Agent on this server and are shared across your phone and computer.",
   "settings.personalization.placeholder": "Add custom instructions...",
   "settings.personalization.editorLabel": "Custom instructions editor",
   "settings.personalization.saved": "Saved; effective for new conversations",
@@ -4162,10 +4167,25 @@ const enUS: Record<string, string> = {
   "settings.memory.viewer.fileLoading": "Loading file…",
   "settings.memory.viewer.fileDeleted":
     "This memory file has been deleted. Refresh the file list to update it.",
+  "settings.memory.viewer.fileLoadFailed":
+    "Failed to load this memory file. Check your connection and click Reload.",
   "settings.memory.viewer.fileTooLarge": "This memory file exceeds the 5 MiB preview limit.",
   "settings.memory.viewer.fileChanged":
     "This memory file was updated while being read. Reopen it or refresh the file list.",
   "settings.memory.viewer.noSelection": "Select a memory file to preview it.",
+  "settings.memory.viewer.openFile": "View",
+  "settings.memory.viewer.edit": "Edit",
+  "settings.memory.viewer.save": "Save",
+  "settings.memory.viewer.saving": "Saving…",
+  "settings.memory.viewer.copyPath": "Copy path",
+  "settings.memory.viewer.pathCopied": "Path copied",
+  "settings.memory.viewer.saveConflict":
+    "This memory file changed elsewhere and was not overwritten. Your edits are kept — refresh and try again.",
+  "settings.memory.viewer.saveFailed": "Failed to save: {error}",
+  "settings.memory.viewer.reload": "Reload",
+  "settings.memory.viewer.discardConfirmTitle": "Discard unsaved changes?",
+  "settings.memory.viewer.discardConfirmDescription": "Your unsaved changes will be lost.",
+  "settings.memory.viewer.discardConfirm": "Discard changes",
   "settings.httpProxy": "HTTP Proxy",
   "settings.httpProxyDescription":
     'Route model, MCP, command-tool, extension, and app renderer egress traffic through this proxy; system environment variables are not read. Leave blank and that traffic connects directly, while the embedded browser follows your system proxy settings. Restart the app to take effect; for extensions you can also run "Reload extensions" from the command center.',
@@ -4194,6 +4214,28 @@ const enUS: Record<string, string> = {
   "settings.notification": "Task notifications",
   "settings.notificationDescription":
     "Send desktop notifications when a task completes, fails, or needs approval.",
+  "settings.notificationDescriptionWeb":
+    "Send browser notifications when a task completes, fails, or needs your confirmation.",
+  "settings.notificationPermissionDefault": "Browser notifications are not allowed yet.",
+  "settings.notificationPermissionRequest": "Allow notifications",
+  "settings.notificationPermissionDenied":
+    "Notifications are blocked by the browser. Allow them in site settings or system settings.",
+  "settings.notificationPermissionIosInstall":
+    'On iPhone or iPad, tap Share and choose "Add to Home Screen", then open ZCode from the Home Screen to enable notifications.',
+  "settings.notificationPermissionUnsupported":
+    "This browser does not support system notifications.",
+  "settings.webPush": "Background notifications",
+  "settings.webPushDescription":
+    "Keep getting notifications on this device after you close the page or lock the screen.",
+  "settings.webPushError.permissionDenied":
+    "The browser refused the push subscription. Check the notification permission.",
+  "settings.webPushError.pushUnsupported":
+    "This browser or server does not support background notifications.",
+  "settings.webPushError.serverUnavailable": "The server is unavailable. Try again later.",
+  "settings.webPushError.subscribeFailed":
+    "Could not turn on background notifications. Try again later.",
+  "settings.webPushError.unsubscribeFailed":
+    "Could not turn off background notifications. Try again later.",
   "settings.notificationSound": "Notification sound",
   "settings.notificationSoundDescription":
     "When notifications are enabled, you can mute the task notification sound separately.",
@@ -4457,6 +4499,8 @@ const enUS: Record<string, string> = {
   "settings.browser.otherBrowser.openFailed": "Couldn't open the extension folder.",
   "settings.browser.otherBrowser.unavailable":
     "The connection port is busy. Close extra ZCode windows or instances and restart ZCode.",
+  "settings.browser.webUnsupported":
+    "This web page cannot import Chrome sign-in data from your computer or clear the ZCode desktop app's built-in browser data; those are only available in the ZCode desktop app. The server-side agent's headless browser is not affected.",
   "settings.browser.import.title": "Import Chrome sign-in state",
   "settings.browser.import.description":
     "Bring your Chrome sign-in state into the built-in browser once, so the AI can open sites you are already signed in to and work more smoothly.",
@@ -4738,6 +4782,8 @@ const enUS: Record<string, string> = {
     "{device} is offline. Its configuration cannot be read or changed until it reconnects.",
   "settings.scope.deviceConnecting": "Connecting to {device}…",
   "settings.scope.localDevice": "This computer",
+  // In standalone Web / mobile remote control the user/local scope is backed by the current server Host.
+  "settings.scope.server": "Current server",
   "settings.scope.label": "Scope",
   "settings.scope.user": "User",
   "settings.scope.workspace": "Workspace",
@@ -7929,6 +7975,8 @@ const enUS: Record<string, string> = {
     "Video attachment {filename} is too large ({size}). Please compress it to {maxSize} or smaller and try again.",
   "chat.attachments.oversizedInlinePdf":
     "PDF attachment {filename} is too large ({size}). Please compress it to {maxSize} or smaller and try again.",
+  "chat.attachments.oversizedInlineFile":
+    "Attachment {filename} is too large ({size}). Maximum size per attachment is {maxSize}.",
   "chat.attachments.restoreDropped":
     "Some draft attachments could not be restored after restart. Please add them again: {filenames}",
   "chat.attachments.clipboardText": "Pasted text",

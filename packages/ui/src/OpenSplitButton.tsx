@@ -39,6 +39,10 @@ import {
   useFileApplications,
 } from "@/file-menu/index.js";
 import { usePlatform } from "@/hooks/usePlatform.js";
+import {
+  isBrowserOpenUnavailable,
+  useSupportsEmbeddedBrowser,
+} from "@/hooks/embeddedBrowserSupport.js";
 import { useFileContextActions } from "@/hooks/useFileContextActions.js";
 import { useWorkspaceOpenInEditorTarget } from "@/hooks/useWorkspaceOpenInEditorTarget.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
@@ -104,6 +108,10 @@ export function OpenSplitButton({
 }: OpenSplitButtonProps) {
   const { intl } = useZCodeIntl();
   const platform = usePlatform();
+  const supportsEmbeddedBrowser = useSupportsEmbeddedBrowser();
+  // 独立 Web 无法打开 file:// 网址（浏览器拦截），菜单里的「打开」入口直接隐藏。
+  const isWebsiteFileOpenUnavailable =
+    target.type === "website" && isBrowserOpenUnavailable(target.url, supportsEmbeddedBrowser);
 
   const previewSource = target.type === "file" ? target.previewSource : undefined;
   const matchedOpenContext = useWorkspaceOpenInEditorTarget({
@@ -131,6 +139,9 @@ export function OpenSplitButton({
   // localhost 预览只有映射到本轮写出的本机 HTML 时才带 sourcePath；纯网址没有文件可找。
   const revealPath = target.type === "file" ? target.path : (target.localPath ?? target.sourcePath);
   const canReveal = Boolean(revealPath && fileActions.canRevealInFileManager({ path: revealPath }));
+  // file:// 网页卡在无内置浏览器且无本地目录打开能力、无自定义视图项时下拉菜单为空，隐藏下拉触发器避免弹出空菜单。
+  const effectiveHideOpenWithMenu =
+    hideOpenWithMenu || (isWebsiteFileOpenUnavailable && !canReveal && !viewMenuItems);
   const fileManagerLabel = getFileManagerLabel(intl);
   const handleReveal = () => {
     // macOS / Windows 定位并选中文件；无系统定位能力时 hook 内部回退为打开所在目录。
@@ -359,7 +370,7 @@ export function OpenSplitButton({
             id: "chat.previewCards.previewInSidePane",
           })}
         </Item>
-        {target.type === "website" ? (
+        {target.type === "website" && !isWebsiteFileOpenUnavailable ? (
           <Item onSelect={handleOpenExternal}>
             <ExternalLinkIcon className="size-4" />
             {intl.formatMessage({ id: "common.open" })}
@@ -442,7 +453,7 @@ export function OpenSplitButton({
           type="button"
           variant="ghost"
           size="default"
-          className={`h-7 rounded-none border-0 gap-1 ${hideOpenWithMenu ? "px-2" : "pr-1.5"}`}
+          className={`h-7 rounded-none border-0 gap-1 ${effectiveHideOpenWithMenu ? "px-2" : "pr-1.5"}`}
           disabled={!canPreview}
           title={openDefaultOnPrimary ? defaultApplicationTitle : undefined}
           aria-label={openDefaultOnPrimary ? defaultApplicationTitle : undefined}
@@ -459,7 +470,7 @@ export function OpenSplitButton({
             intl.formatMessage({ id: "common.open" })
           )}
         </Button>
-        {!hideOpenWithMenu && (
+        {!effectiveHideOpenWithMenu && (
           <DropdownMenuTrigger asChild>
             <Button
               type="button"
@@ -475,7 +486,7 @@ export function OpenSplitButton({
           </DropdownMenuTrigger>
         )}
       </div>
-      {!hideOpenWithMenu && (
+      {!effectiveHideOpenWithMenu && (
         <DropdownMenuContent
           align="end"
           side="top"
@@ -492,7 +503,7 @@ export function OpenSplitButton({
             canOpenWith={Boolean(
               platform.canOpenLocalFiles && (!isRemoteSource || openInEditorRemoteTarget),
             )}
-            handleOpenExternal={handleOpenExternal}
+            handleOpenExternal={isWebsiteFileOpenUnavailable ? undefined : handleOpenExternal}
             handleOpenInEditor={handleOpenInEditor}
             handleOpenDefault={
               canOpenNative && platform.openExternalFile ? handleOpenDefault : undefined
@@ -556,7 +567,7 @@ function OpenSplitButtonDropdownActions({
   sortedEditors: readonly (EditorInfo & { isDefault?: boolean })[];
   loadingEditors: boolean;
   predictedApplicationCount?: number;
-  handleOpenExternal: () => void;
+  handleOpenExternal?: () => void;
   handleOpenInEditor: (editor: EditorInfo) => void;
   handleOpenDefault?: () => void;
   canOpenWith: boolean;
@@ -574,14 +585,16 @@ function OpenSplitButtonDropdownActions({
     <>
       {target.type === "website" ? (
         <>
-          <DropdownMenuItem onSelect={handleOpenExternal}>
-            <ExternalLinkIcon className="size-4" />
-            <span>
-              {intl.formatMessage({
-                id: "chat.previewCards.openExternal",
-              })}
-            </span>
-          </DropdownMenuItem>
+          {handleOpenExternal ? (
+            <DropdownMenuItem onSelect={handleOpenExternal}>
+              <ExternalLinkIcon className="size-4" />
+              <span>
+                {intl.formatMessage({
+                  id: "chat.previewCards.openExternal",
+                })}
+              </span>
+            </DropdownMenuItem>
+          ) : null}
           {revealItem}
         </>
       ) : (

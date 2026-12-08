@@ -17,14 +17,19 @@ export function resolveOpenTabLauncherItemIds({
   isOfficeMode,
   canOpenSites,
   canOpenSelectionSideConversation,
+  supportsEmbeddedBrowser = true,
 }: {
   developerToolsEnabled: boolean;
   isOfficeMode: boolean;
   canOpenSites: boolean;
   canOpenSelectionSideConversation: boolean;
+  /** 宿主不支持内置浏览器（如独立 Web）时隐藏「浏览器」入口；未传参保持显示。 */
+  supportsEmbeddedBrowser?: boolean;
 }): OpenTabLauncherItemId[] {
   // 办公模式只隐藏新建终端和审查入口；不能因固定六项而破坏既有模式约束。
-  const ids: OpenTabLauncherItemId[] = ["files", "browser", "terminal", "review"];
+  const ids: OpenTabLauncherItemId[] = ["files"];
+  if (supportsEmbeddedBrowser) ids.push("browser");
+  ids.push("terminal", "review");
   // 入口与实际打开能力共用条件，避免草稿、手机或远端出现无法执行的任务级操作。
   if (canOpenSites) ids.push("sites");
   if (canOpenSelectionSideConversation) ids.push("selection-side-conversation");

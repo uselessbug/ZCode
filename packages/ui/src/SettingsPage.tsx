@@ -2,7 +2,7 @@ import { useSetInterfaceModeWithTelemetry } from "@/lib/appTelemetry.js";
 import { DataSyncSection } from "@/data-sync/index.js";
 import { getWorkspaceSourceServerId } from "@/conversation-workspace-target/sourceIdentity.js";
 /* oxlint-disable eslint(max-lines) */
-import { ArrowLeft, type LucideIcon } from "lucide-react";
+import { ArrowLeft, Rocket, type LucideIcon } from "lucide-react";
 import { useStore } from "zustand";
 import {
   marketingNavigation,
@@ -427,6 +427,34 @@ export function SettingsPage({
           linuxCloseToTrayCapability.gnomeLikeWithoutTray,
       }
     : undefined;
+  const [webPushSearchAvailable, setWebPushSearchAvailable] = useState(false);
+  useEffect(() => {
+    if (isDesktop || !platform.setWebPushSubscribed || !platform.getWebNotificationState) {
+      setWebPushSearchAvailable(false);
+      return;
+    }
+    let cancelled = false;
+    const apply = (state: {
+      pushAvailable?: boolean;
+      pushSupported: boolean;
+      permission: string;
+    }) => {
+      if (cancelled) return;
+      setWebPushSearchAvailable(
+        Boolean(state.pushAvailable) &&
+          (state.pushSupported || state.permission === "ios-install-required"),
+      );
+    };
+    platform
+      .getWebNotificationState()
+      .then(apply)
+      .catch(() => {});
+    const dispose = platform.onWebNotificationStateChanged?.(apply);
+    return () => {
+      cancelled = true;
+      dispose?.();
+    };
+  }, [isDesktop, platform]);
   const marketingRequest = useStore(marketingNavigation, (state) => state.request);
   useEffect(() => {
     if (marketingRequest?.target.page !== "settings") return;
@@ -729,6 +757,12 @@ export function SettingsPage({
     },
     [activeSection],
   );
+  const localHostServices = useBaseWorkspaceServices();
+  // Worktrees 分区经本机 Host 的 IManagedWorktreeInventoryService 提供：桌面始终可用，
+  // 独立 Web 本地连接在 Host 暴露该服务时同样可用；手机远控 relay 不提供。
+  const canManageWorktrees =
+    Boolean(isDesktop) ||
+    (!isWebRemoteControl && Boolean(localHostServices.managedWorktreeInventoryService));
   const navigateToSettingsSection = (section: SettingsSectionId, setting?: SettingsSearchId) => {
     setPluginNavigationOrigin(undefined);
     setTargetSourceServerId(undefined);
@@ -740,10 +774,10 @@ export function SettingsPage({
     if (setting) setSearchTarget({ id: setting });
   };
   useEffect(() => {
-    if (!isSettingsSectionAvailable(activeSection, Boolean(isDesktop))) {
+    if (!isSettingsSectionAvailable(activeSection, Boolean(isDesktop), canManageWorktrees)) {
       setActiveSettingsSection("general");
     }
-  }, [activeSection, isDesktop, setActiveSettingsSection]);
+  }, [activeSection, isDesktop, canManageWorktrees, setActiveSettingsSection]);
   const handleOpenCodingPlanUpgradeSettings = useCallback(
     (
       providerId: string,
@@ -808,7 +842,6 @@ export function SettingsPage({
   );
   const selectDirectory = useSelectDirectory();
   const services = useServices();
-  const localHostServices = useBaseWorkspaceServices();
   const projectDirectory = useOptionalProjectDirectory();
   // SettingsPage 可能挂在远端 workspace 的 ServiceProvider 下；共享设置属于本机 Host，
   // 读写必须固定走本机 settingService，否则会写进远端 setting。
@@ -1619,12 +1652,14 @@ export function SettingsPage({
               <div className="px-3 pb-3 max-lg:flex max-lg:justify-center compact-web:shrink-0 compact-web:px-1 compact-web:pb-0">
                 <SettingsSearch
                   sections={settingsSections}
+                  canManageWorktrees={canManageWorktrees}
                   availability={{
                     desktop: Boolean(isDesktop),
                     windowsHost: hostPlatform === "win32",
                     tray: Boolean(isWindowsDesktop || isLinuxDesktop),
                     notWindows: !isWindowsDesktop,
                     macDesktop: Boolean(isDesktop && isMacDesktop),
+                    webPush: !isDesktop && webPushSearchAvailable,
                     computerUse: resolveComputerUseAvailability({
                       isDesktop: Boolean(isDesktop),
                       isMacDesktop: Boolean(isMacDesktop),
@@ -1668,7 +1703,9 @@ export function SettingsPage({
                           {groupLabel}
                         </div>
                         {group.sections
-                          .filter(({ id }) => isSettingsSectionAvailable(id, Boolean(isDesktop)))
+                          .filter(({ id }) =>
+                            isSettingsSectionAvailable(id, Boolean(isDesktop), canManageWorktrees),
+                          )
                           .map(({ id, icon: Icon, titleId }) => {
                             const isActive = activeSection === id;
                             const label = intl.formatMessage({ id: titleId });
@@ -1706,6 +1743,26 @@ export function SettingsPage({
                       </div>
                     );
                   })}
+                  {/* 上游迁移入口位于桌面专用的数据同步页，独立 Web 保留原入口。 */}
+                  {!isDesktop ? (
+                    <SettingsSidebarButton
+                      icon={Rocket}
+                      label={intl.formatMessage({ id: "settings.onboarding" })}
+                      className="border border-dashed border-border hover:border-border-hover"
+                      onClick={() => {
+                        runUserAction({
+                          input: {
+                            featureId: "settings.navigation",
+                            action: "open_onboarding",
+                            trigger: "button",
+                          },
+                          operation: requestMigrationDialog,
+                          completed: { resultSource: "local_commit" },
+                          failureStage: "dialog_open",
+                        });
+                      }}
+                    />
+                  ) : null}
                 </div>
               </nav>
 
@@ -2130,19 +2187,20 @@ export function SettingsPage({
                               />
                             </ServiceProvider>
                           ) : activeSection === "personalization" ? (
-                            // 个性化指令编辑的是本机 ~/.zcode/AGENTS.md（Agent 实际读取的文件）。
-                            // 仅桌面本地入口可编辑：手机远控的 base services 可能归属远程
-                            // Source（remoteWorkspaceServiceCollection 注册的是远端 settingService），
-                            // 编辑会写错机器；Web 端只显示本地桌面端指引。
+                            // 复用 base Host：桌面编辑本机，独立 Web 编辑服务器；
+                            // 官方 relay 远控保留上游仅桌面端边界。
                             <PersonalizationSection
                               settingService={localHostServices.settingService}
                               isDesktop={Boolean(isDesktop)}
+                              isStandaloneWeb={!isDesktop && !isWebRemoteControl}
                             />
                           ) : activeSection === "memory" ? (
                             <MemorySettingsPage
                               workspacePath={activeWorkspacePath}
                               workspaceIdentity={activeWorkspaceIdentity}
                               isDesktop={Boolean(isDesktop)}
+                              // 独立 Web 的 base Host 是服务器本机；官方 relay 远控不开放项目记忆页内读写。
+                              isStandaloneWeb={!isDesktop && !isWebRemoteControl}
                               workspaceDisplayNames={memoryWorkspaceDisplayNames}
                             />
                           ) : activeSection === "plugin" ? (
@@ -2219,7 +2277,7 @@ export function SettingsPage({
                               onLogin={onLogin}
                               onOpenTask={onOpenTask}
                             />
-                          ) : activeSection === "worktrees" && isDesktop ? (
+                          ) : activeSection === "worktrees" && canManageWorktrees ? (
                             <WorktreesSettingsSection
                               key={`worktrees:${settingsSectionNavigationVersion}`}
                               workspacePath={activeWorkspacePath}
